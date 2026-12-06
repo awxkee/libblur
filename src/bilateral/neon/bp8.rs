@@ -81,8 +81,10 @@ impl<const N: usize> BilateralUnit<u8> for BilateralExecutionUnitNeon<'_, N> {
 
         unsafe {
             for (wx, (dst, center)) in dst_row
-                .chunks_exact_mut(16)
-                .zip(src_row.chunks_exact(16))
+                .as_chunks_mut::<16>()
+                .0
+                .iter_mut()
+                .zip(src_row.as_chunks::<16>().0.iter())
                 .enumerate()
             {
                 let mut sum0 = vdupq_n_f32(0.);
@@ -168,15 +170,16 @@ impl<const N: usize> BilateralUnit<u8> for BilateralExecutionUnitNeon<'_, N> {
                 offset += 16;
             }
 
-            dst_row = dst_row.chunks_exact_mut(16).into_remainder();
-            src_row = src_row.chunks_exact(16).remainder();
+            dst_row = dst_row.as_chunks_mut::<16>().1;
+            src_row = src_row.as_chunks::<16>().1;
         }
 
         unsafe {
-            for (wx, (dst, center)) in dst_row
-                .chunks_exact_mut(8)
-                .zip(src_row.chunks_exact(8))
-                .enumerate()
+            for (dst, center) in dst_row
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip(src_row.as_chunks::<8>().0.iter())
             {
                 let mut sum0 = vdupq_n_f32(0.);
                 let mut sum1 = vdupq_n_f32(0.);
@@ -186,7 +189,8 @@ impl<const N: usize> BilateralUnit<u8> for BilateralExecutionUnitNeon<'_, N> {
 
                 let cx = vshll_n_u8::<8>(vld1_u8(center.as_ptr().cast()));
 
-                let x = offset + wx * 8;
+                // `offset` already advances by 8 per chunk, so it is the chunk start.
+                let x = offset;
 
                 for (ky, ky_row) in sliced_range
                     .chunks_exact(self.params.kernel_size)
@@ -236,23 +240,25 @@ impl<const N: usize> BilateralUnit<u8> for BilateralExecutionUnitNeon<'_, N> {
             }
         }
 
-        let dst_row = dst_row.chunks_exact_mut(8).into_remainder();
-        let src_row = src_row.chunks_exact(8).remainder();
+        let dst_row = dst_row.as_chunks_mut::<8>().1;
+        let src_row = src_row.as_chunks::<8>().1;
 
         for (x, (dst, &center)) in dst_row.iter_mut().zip(src_row.iter()).enumerate() {
             let mut sum0 = 0f32;
             let mut iw0 = 0f32;
 
+            // Byte position in the row; `offset` is where the scalar tail starts.
             let x = x + offset;
 
+            // Channel of this byte, and the start of its pixel.
             let sx = x % N;
             for (ky, ky_row) in sliced_range
                 .chunks_exact(self.params.kernel_size)
                 .enumerate()
             {
                 let c_slice = (y + ky) * a_stride + x - sx;
-                let c_px_slice =
-                    &a_src[(c_slice + sx)..(c_slice + N * self.params.kernel_size - sx)];
+                // Taps for this channel are at `sx + w * N` for `w in 0..kernel_size`.
+                let c_px_slice = &a_src[(c_slice + sx)..(c_slice + N * self.params.kernel_size)];
                 for (&c_px, &rwz) in c_px_slice.iter().step_by(N).zip(ky_row.iter()) {
                     let z0 = rwz * ss[(center as u16 * 256 + c_px as u16) as usize];
                     sum0 += z0 * c_px as f32;
@@ -263,7 +269,6 @@ impl<const N: usize> BilateralUnit<u8> for BilateralExecutionUnitNeon<'_, N> {
             iw0 = if iw0 == 0. { 1. } else { iw0 };
 
             *dst = (sum0 / iw0).round().min(255.).max(0.) as u8;
-            offset += 1;
         }
     }
 }

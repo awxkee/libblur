@@ -157,7 +157,9 @@ pub(crate) fn avx_median_blur_5x5(
 #[target_feature(enable = "avx2")]
 fn median_blur_5x5_impl(dst: &mut [u8], rows: [&[u8]; 5], width: usize, channels: usize) {
     // Left border: 2 pixels need clamped left neighbors
-    for bx in 0..2 {
+    // Images narrower than the kernel radius have fewer than 2 border pixels.
+    let pixels = width / channels;
+    for bx in 0..2.min(pixels) {
         let x = bx * channels;
         write_scalar_5x5(dst, rows, x, width, channels);
     }
@@ -276,14 +278,17 @@ fn median_blur_5x5_impl(dst: &mut [u8], rows: [&[u8]; 5], width: usize, channels
     }
 
     // Scalar tail (interior pixels that didn't fit in SIMD)
+    // SIMD loops advance in bytes, so `x` may now point into the middle of a pixel.
+    // The scalar path clamps neighbours per pixel and must start on a pixel boundary.
+    x -= x % channels;
     while x < width.saturating_sub(2 * channels) {
         write_scalar_5x5(dst, rows, x, width, channels);
         x += channels;
     }
 
     // Right border: last 2 pixels need clamped right neighbors
-    for bx in 0..2 {
-        let x = width - (2 - bx) * channels;
+    for px in pixels.saturating_sub(2)..pixels {
+        let x = px * channels;
         write_scalar_5x5(dst, rows, x, width, channels);
     }
 }

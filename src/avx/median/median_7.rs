@@ -234,7 +234,9 @@ fn write_scalar_7x7(dst: &mut [u8], rows: [&[u8]; 7], x: usize, width: usize, ch
 #[target_feature(enable = "avx2")]
 fn median_blur_7x7_impl(dst: &mut [u8], rows: [&[u8]; 7], width: usize, channels: usize) {
     // Left border: 3 pixels need clamped left neighbors
-    for bx in 0..3 {
+    // Images narrower than the kernel radius have fewer than 3 border pixels.
+    let pixels = width / channels;
+    for bx in 0..3.min(pixels) {
         let x = bx * channels;
         write_scalar_7x7(dst, rows, x, width, channels);
     }
@@ -422,14 +424,17 @@ fn median_blur_7x7_impl(dst: &mut [u8], rows: [&[u8]; 7], width: usize, channels
     }
 
     // Scalar tail
+    // SIMD loops advance in bytes, so `x` may now point into the middle of a pixel.
+    // The scalar path clamps neighbours per pixel and must start on a pixel boundary.
+    x -= x % channels;
     while x < width.saturating_sub(3 * channels) {
         write_scalar_7x7(dst, rows, x, width, channels);
         x += channels;
     }
 
     // Right border: last 3 pixels
-    for bx in 0..3 {
-        let x = width - (3 - bx) * channels;
+    for px in pixels.saturating_sub(3)..pixels {
+        let x = px * channels;
         write_scalar_7x7(dst, rows, x, width, channels);
     }
 }

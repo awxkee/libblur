@@ -294,6 +294,48 @@ where
     }
 }
 
+/// Computes the size of one axis of the bilateral grid.
+///
+/// `extent` is the largest coordinate on this axis before scaling (`width - 1`, `height - 1`
+/// or the range of the sample values), `scale` is `1 / sigma`.
+///
+/// The grid is accessed without bounds checks, so this verifies that the largest index the
+/// splatting pass can produce for this axis, `extent * scale + 0.5 + padding`, actually fits.
+/// This rejects NaN and too small sigmas, and sizes that `f32` cannot represent precisely.
+fn bilateral_grid_axis(extent: f32, scale: f32, padding: f32) -> Result<usize, BlurError> {
+    // Expressions must stay in sync with the ones used in `fast_bilateral_filter_impl`.
+    let size = (extent * scale) + 1. + 2. * padding;
+    let max_index = (extent * scale + 0.5f32) + padding;
+    // `as usize` saturates and maps NaN to 0, so check the floating point values first.
+    if !size.is_finite() || !max_index.is_finite() || size >= usize::MAX as f32 {
+        return Err(BlurError::ExceedingPointerSize);
+    }
+    let size = size as usize;
+    if max_index < 0. || max_index as usize >= size {
+        return Err(BlurError::ExceedingPointerSize);
+    }
+    Ok(size)
+}
+
+/// Allocates a zeroed bilateral grid, reporting an allocation failure instead of aborting.
+fn alloc_bilateral_grid<T: Copy + Default>(len: usize) -> Result<Vec<Vector<T>>, BlurError> {
+    let mut grid = Vec::new();
+    grid.try_reserve_exact(len)
+        .map_err(|_| BlurError::ExceedingPointerSize)?;
+    grid.resize(len, Vector::<T>::default());
+    Ok(grid)
+}
+
+#[inline]
+fn validate_bilateral_sigmas(spatial_sigma: f32, range_sigma: f32) -> Result<(), BlurError> {
+    // NaN must be rejected explicitly: every comparison with NaN is false.
+    // +Infinity is accepted, it collapses the corresponding grid axis.
+    if spatial_sigma.is_nan() || range_sigma.is_nan() || spatial_sigma <= 0. || range_sigma <= 0. {
+        return Err(BlurError::NegativeOrZeroSigma);
+    }
+    Ok(())
+}
+
 #[allow(clippy::manual_clamp)]
 fn fast_bilateral_filter_impl<
     T: Copy
@@ -317,7 +359,8 @@ fn fast_bilateral_filter_impl<
     dst: &mut [T],
     spatial_sigma: f32,
     range_sigma: f32,
-) where
+) -> Result<(), BlurError>
+where
     f32: AsPrimitive<T>,
 {
     let width = img.width;
@@ -337,12 +380,27 @@ fn fast_bilateral_filter_impl<
     let spatial_sigma_scale = 1. / spatial_sigma;
     let range_sigma_scale = 1. / range_sigma;
 
-    let small_width = (((width - 1) as f32 * spatial_sigma_scale) + 1. + 2. * padding_xy) as usize;
-    let small_height =
-        (((height - 1) as f32 * spatial_sigma_scale) + 1. + 2. * padding_xy) as usize;
-    let small_depth = ((base_delta.as_() * range_sigma_scale) + 1. + 2. * padding_z) as usize;
+    let base_delta: f32 = base_delta.as_();
+    if !base_delta.is_finite() {
+        // Non-finite (or entirely NaN) samples in a floating point image: the range axis
+        // of the grid cannot be sized.
+        return Err(BlurError::InvalidArguments);
+    }
 
-    let mut target = vec![Vector::<T>::default(); small_height * small_depth * small_width];
+    let small_width = bilateral_grid_axis((width - 1) as f32, spatial_sigma_scale, padding_xy)?;
+    let small_height = bilateral_grid_axis((height - 1) as f32, spatial_sigma_scale, padding_xy)?;
+    let small_depth = bilateral_grid_axis(base_delta, range_sigma_scale, padding_z)?;
+
+    let grid_len = small_height
+        .checked_mul(small_depth)
+        .and_then(|v| v.checked_mul(small_width))
+        .filter(|&v| {
+            v.checked_mul(size_of::<Vector<T>>())
+                .is_some_and(|bytes| bytes <= isize::MAX as usize)
+        })
+        .ok_or(BlurError::ExceedingPointerSize)?;
+
+    let mut target = alloc_bilateral_grid::<T>(grid_len)?;
 
     let mut data = Array3D::<T>::new(&mut target, small_width, small_height, small_depth);
 
@@ -358,6 +416,15 @@ fn fast_bilateral_filter_impl<
             let small_y = ((y as f32) * spatial_sigma_scale + 0.5f32) + padding_xy;
             let small_z = ((z.as_()) * range_sigma_scale + 0.5f32) + padding_z;
 
+            // `bilateral_grid_axis` guarantees that the largest index each axis can produce
+            // here is inside the grid, but the grid is accessed without bounds checks, so keep
+            // a debug-time guard as well.
+            debug_assert!(
+                (small_x as usize) < small_width
+                    && (small_y as usize) < small_height
+                    && (small_z as usize) < small_depth
+            );
+
             let mut d = *data.find(small_x as usize, small_y as usize, small_z as usize);
             d.x += pixel;
             d.y += 1.0f32.as_();
@@ -365,7 +432,7 @@ fn fast_bilateral_filter_impl<
         }
     }
 
-    let mut target2 = vec![Vector::<T>::default(); small_height * small_depth * small_width];
+    let mut target2 = alloc_bilateral_grid::<T>(grid_len)?;
 
     let mut buffer = Array3D::<T>::new(&mut target2, small_width, small_height, small_depth);
 
@@ -561,7 +628,8 @@ fn fast_bilateral_filter_impl<
                     0f32.as_()
                 };
             }
-        })
+        });
+    Ok(())
 }
 
 pub trait BilinearWorkingItem<T> {
@@ -621,10 +689,7 @@ fn fast_bilateral_filter_plane_impl<
         img.size_matches_mut(dst)?;
         let width = img.width;
         let height = img.height;
-        assert!(
-            !(spatial_sigma <= 0. || range_sigma <= 0.0),
-            "Spatial sigma and range sigma must be more than 0"
-        );
+        validate_bilateral_sigmas(spatial_sigma, range_sigma)?;
         let mut chan0 = vec![0f32; width as usize * height as usize];
         for (dst, src) in chan0
             .chunks_exact_mut(width as usize)
@@ -642,7 +707,7 @@ fn fast_bilateral_filter_plane_impl<
             working_dst.data.borrow_mut(),
             spatial_sigma,
             range_sigma,
-        );
+        )?;
 
         let dst_stride = dst.row_stride() as usize;
 
@@ -672,10 +737,7 @@ pub(crate) fn fast_bilateral_filter_gray_alpha_impl<
 ) -> Result<(), BlurError> {
     img.check_layout_channels(2)?;
     dst.check_layout_channels(2, Some(img))?;
-    assert!(
-        !(spatial_sigma <= 0. || range_sigma <= 0.0),
-        "Spatial sigma and range sigma must be more than 0"
-    );
+    validate_bilateral_sigmas(spatial_sigma, range_sigma)?;
 
     let thread_count = threading_policy.thread_count(img.width, img.height) as u32;
     let pool = rayon::ThreadPoolBuilder::new()
@@ -711,9 +773,11 @@ pub(crate) fn fast_bilateral_filter_gray_alpha_impl<
         let ref0 = in_image0.to_immutable_ref();
         let ref1 = in_image1.to_immutable_ref();
 
+        let mut r0: Result<(), BlurError> = Ok(());
+        let mut r1: Result<(), BlurError> = Ok(());
         pool.scope(|s| {
             s.spawn(|_| {
-                fast_bilateral_filter_impl(
+                r0 = fast_bilateral_filter_impl(
                     &ref0,
                     working_dst0.data.borrow_mut(),
                     spatial_sigma,
@@ -721,7 +785,7 @@ pub(crate) fn fast_bilateral_filter_gray_alpha_impl<
                 );
             });
             s.spawn(|_| {
-                fast_bilateral_filter_impl(
+                r1 = fast_bilateral_filter_impl(
                     &ref1,
                     working_dst1.data.borrow_mut(),
                     spatial_sigma,
@@ -729,6 +793,8 @@ pub(crate) fn fast_bilateral_filter_gray_alpha_impl<
                 );
             });
         });
+        r0?;
+        r1?;
 
         let dst_stride = dst.row_stride() as usize;
 
@@ -768,10 +834,7 @@ fn fast_bilateral_filter_rgb_impl<
         img.size_matches_mut(dst)?;
         let width = img.width;
         let height = img.height;
-        assert!(
-            !(spatial_sigma <= 0. || range_sigma <= 0.0),
-            "Spatial sigma and range sigma must be more than 0"
-        );
+        validate_bilateral_sigmas(spatial_sigma, range_sigma)?;
         let mut in_image0 = BlurImageMut::alloc(width, height, FastBlurChannels::Plane);
         let mut in_image1 = BlurImageMut::alloc(width, height, FastBlurChannels::Plane);
         let mut in_image2 = BlurImageMut::alloc(width, height, FastBlurChannels::Plane);
@@ -803,9 +866,12 @@ fn fast_bilateral_filter_rgb_impl<
         let ref1 = in_image1.to_immutable_ref();
         let ref2 = in_image2.to_immutable_ref();
 
+        let mut r0: Result<(), BlurError> = Ok(());
+        let mut r1: Result<(), BlurError> = Ok(());
+        let mut r2: Result<(), BlurError> = Ok(());
         pool.scope(|s| {
             s.spawn(|_| {
-                fast_bilateral_filter_impl(
+                r0 = fast_bilateral_filter_impl(
                     &ref0,
                     working_dst0.data.borrow_mut(),
                     spatial_sigma,
@@ -813,7 +879,7 @@ fn fast_bilateral_filter_rgb_impl<
                 );
             });
             s.spawn(|_| {
-                fast_bilateral_filter_impl(
+                r1 = fast_bilateral_filter_impl(
                     &ref1,
                     working_dst1.data.borrow_mut(),
                     spatial_sigma,
@@ -821,7 +887,7 @@ fn fast_bilateral_filter_rgb_impl<
                 );
             });
             s.spawn(|_| {
-                fast_bilateral_filter_impl(
+                r2 = fast_bilateral_filter_impl(
                     &ref2,
                     working_dst2.data.borrow_mut(),
                     spatial_sigma,
@@ -829,6 +895,9 @@ fn fast_bilateral_filter_rgb_impl<
                 );
             });
         });
+        r0?;
+        r1?;
+        r2?;
 
         let dst_stride = dst.row_stride() as usize;
 
@@ -872,10 +941,7 @@ fn fast_bilateral_filter_rgba_impl<
         img.size_matches_mut(dst)?;
         let width = img.width;
         let height = img.height;
-        assert!(
-            !(spatial_sigma <= 0. || range_sigma <= 0.0),
-            "Spatial sigma and range sigma must be more than 0"
-        );
+        validate_bilateral_sigmas(spatial_sigma, range_sigma)?;
         let mut in_image0 = BlurImageMut::alloc(width, height, FastBlurChannels::Plane);
         let mut in_image1 = BlurImageMut::alloc(width, height, FastBlurChannels::Plane);
         let mut in_image2 = BlurImageMut::alloc(width, height, FastBlurChannels::Plane);
@@ -913,9 +979,13 @@ fn fast_bilateral_filter_rgba_impl<
         let ref2 = in_image2.to_immutable_ref();
         let ref3 = in_image3.to_immutable_ref();
 
+        let mut r0: Result<(), BlurError> = Ok(());
+        let mut r1: Result<(), BlurError> = Ok(());
+        let mut r2: Result<(), BlurError> = Ok(());
+        let mut r3: Result<(), BlurError> = Ok(());
         pool.scope(|s| {
             s.spawn(|_| {
-                fast_bilateral_filter_impl(
+                r0 = fast_bilateral_filter_impl(
                     &ref0,
                     working_dst0.data.borrow_mut(),
                     spatial_sigma,
@@ -924,7 +994,7 @@ fn fast_bilateral_filter_rgba_impl<
             });
 
             s.spawn(|_| {
-                fast_bilateral_filter_impl(
+                r1 = fast_bilateral_filter_impl(
                     &ref1,
                     working_dst1.data.borrow_mut(),
                     spatial_sigma,
@@ -933,7 +1003,7 @@ fn fast_bilateral_filter_rgba_impl<
             });
 
             s.spawn(|_| {
-                fast_bilateral_filter_impl(
+                r2 = fast_bilateral_filter_impl(
                     &ref2,
                     working_dst2.data.borrow_mut(),
                     spatial_sigma,
@@ -942,7 +1012,7 @@ fn fast_bilateral_filter_rgba_impl<
             });
 
             s.spawn(|_| {
-                fast_bilateral_filter_impl(
+                r3 = fast_bilateral_filter_impl(
                     &ref3,
                     working_dst3.data.borrow_mut(),
                     spatial_sigma,
@@ -950,6 +1020,10 @@ fn fast_bilateral_filter_rgba_impl<
                 );
             })
         });
+        r0?;
+        r1?;
+        r2?;
+        r3?;
 
         let dst_stride = dst.row_stride() as usize;
 
@@ -1123,4 +1197,116 @@ pub fn fast_bilateral_filter_f32(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_u8(channels: FastBlurChannels, spatial: f32, range: f32) -> Result<(), BlurError> {
+        let (w, h) = (8u32, 8u32);
+        let src = vec![100u8; (w * h) as usize * channels.channels()];
+        let img = BlurImage::borrow(&src, w, h, channels);
+        let mut dst = BlurImageMut::alloc(w, h, channels);
+        fast_bilateral_filter(&img, &mut dst, spatial, range, ThreadingPolicy::Single)
+    }
+
+    #[test]
+    fn rejects_nan_sigma() {
+        for cn in [
+            FastBlurChannels::Plane,
+            FastBlurChannels::Channels3,
+            FastBlurChannels::Channels4,
+        ] {
+            assert!(matches!(
+                run_u8(cn, f32::NAN, 1.0),
+                Err(BlurError::NegativeOrZeroSigma)
+            ));
+            assert!(matches!(
+                run_u8(cn, 1.0, f32::NAN),
+                Err(BlurError::NegativeOrZeroSigma)
+            ));
+            assert!(matches!(
+                run_u8(cn, 0.0, 1.0),
+                Err(BlurError::NegativeOrZeroSigma)
+            ));
+            assert!(matches!(
+                run_u8(cn, 1.0, -1.0),
+                Err(BlurError::NegativeOrZeroSigma)
+            ));
+        }
+    }
+
+    #[test]
+    fn rejects_tiny_sigma() {
+        for cn in [
+            FastBlurChannels::Plane,
+            FastBlurChannels::Channels3,
+            FastBlurChannels::Channels4,
+        ] {
+            assert!(run_u8(cn, 1e-30, 1.0).is_err());
+            assert!(run_u8(cn, f32::MIN_POSITIVE, 1.0).is_err());
+            assert!(run_u8(cn, 1e-20, 1e-20).is_err());
+        }
+        let (w, h) = (8u32, 8u32);
+        let src = vec![100u16; (w * h) as usize];
+        let img = BlurImage::borrow(&src, w, h, FastBlurChannels::Plane);
+        let mut dst = BlurImageMut::alloc(w, h, FastBlurChannels::Plane);
+        assert!(
+            fast_bilateral_filter_u16(&img, &mut dst, 1e-30, 1.0, ThreadingPolicy::Single).is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_non_finite_f32_samples() {
+        let (w, h) = (8u32, 8u32);
+        for poison in [f32::INFINITY, f32::NEG_INFINITY] {
+            let mut src = vec![0.5f32; (w * h) as usize];
+            src[3] = poison;
+            let img = BlurImage::borrow(&src, w, h, FastBlurChannels::Plane);
+            let mut dst = BlurImageMut::alloc(w, h, FastBlurChannels::Plane);
+            assert!(
+                fast_bilateral_filter_f32(&img, &mut dst, 2.0, 0.1, ThreadingPolicy::Single)
+                    .is_err()
+            );
+        }
+        // An image consisting only of NaN has no valid range at all.
+        let src = vec![f32::NAN; (w * h) as usize];
+        let img = BlurImage::borrow(&src, w, h, FastBlurChannels::Plane);
+        let mut dst = BlurImageMut::alloc(w, h, FastBlurChannels::Plane);
+        assert!(
+            fast_bilateral_filter_f32(&img, &mut dst, 2.0, 0.1, ThreadingPolicy::Single).is_err()
+        );
+    }
+
+    #[test]
+    fn accepts_regular_sigmas() {
+        for cn in [
+            FastBlurChannels::Plane,
+            FastBlurChannels::Channels3,
+            FastBlurChannels::Channels4,
+        ] {
+            for spatial in [0.1f32, 0.5, 1.0, 3.0, 25.0, 1e6, f32::INFINITY] {
+                for range in [0.01f32, 0.1, 1.0, 1e6, f32::INFINITY] {
+                    assert!(run_u8(cn, spatial, range).is_ok(), "{spatial} {range}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grid_axis_bounds() {
+        assert!(bilateral_grid_axis(7., f32::NAN, 2.).is_err());
+        assert!(bilateral_grid_axis(7., f32::INFINITY, 2.).is_err());
+        assert!(bilateral_grid_axis(7., 1e30, 2.).is_err());
+        assert!(bilateral_grid_axis(-1e30, 1., 2.).is_err());
+        assert_eq!(bilateral_grid_axis(7., 1., 2.).unwrap(), 12);
+        assert_eq!(bilateral_grid_axis(7., 0., 2.).unwrap(), 5);
+        // f32 can no longer distinguish `+ 2.5` from `+ 5` here, the check must catch it.
+        for e in [1u32 << 25, 1 << 26, 1 << 30] {
+            if let Ok(size) = bilateral_grid_axis(e as f32, 1., 2.) {
+                assert!((((e as f32 + 0.5) + 2.) as usize) < size);
+            }
+        }
+    }
 }

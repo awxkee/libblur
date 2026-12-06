@@ -55,10 +55,12 @@ fn avx_ring_vertical_row_summ_impl(
     let v_weight = _mm256_set1_ps(weight);
 
     for (((src_next, src_previous), buffer), dst) in next_row
-        .chunks_exact(32)
-        .zip(previous_row.chunks_exact(32))
-        .zip(working_row.chunks_exact_mut(32))
-        .zip(dst.chunks_exact_mut(32))
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .zip(previous_row.as_chunks::<32>().0.iter())
+        .zip(working_row.as_chunks_mut::<32>().0.iter_mut())
+        .zip(dst.as_chunks_mut::<32>().0.iter_mut())
     {
         unsafe {
             let mut weight0 = _mm256_loadu_si256(buffer.as_ptr() as *const _);
@@ -150,16 +152,18 @@ fn avx_ring_vertical_row_summ_impl(
         }
     }
 
-    let next_rem = next_row.chunks_exact(32).remainder();
-    let previous_rem = previous_row.chunks_exact(32).remainder();
-    let working_rem = working_row.chunks_exact_mut(32).into_remainder();
-    let dst_rem = dst.chunks_exact_mut(32).into_remainder();
+    let next_rem = next_row.as_chunks::<32>().1;
+    let previous_rem = previous_row.as_chunks::<32>().1;
+    let working_rem = working_row.as_chunks_mut::<32>().1;
+    let dst_rem = dst.as_chunks_mut::<32>().1;
 
     for (((src_next, src_previous), buffer), dst) in next_rem
-        .chunks_exact(16)
-        .zip(previous_rem.chunks_exact(16))
-        .zip(working_rem.chunks_exact_mut(16))
-        .zip(dst_rem.chunks_exact_mut(16))
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .zip(previous_rem.as_chunks::<16>().0.iter())
+        .zip(working_rem.as_chunks_mut::<16>().0.iter_mut())
+        .zip(dst_rem.as_chunks_mut::<16>().0.iter_mut())
     {
         unsafe {
             let mut weight0 = _mm_loadu_si128(buffer.as_ptr() as *const _);
@@ -222,10 +226,10 @@ fn avx_ring_vertical_row_summ_impl(
         }
     }
 
-    let next_rem = next_rem.chunks_exact(16).remainder();
-    let previous_rem = previous_row.chunks_exact(16).remainder();
-    let working_rem = working_row.chunks_exact_mut(16).into_remainder();
-    let dst_rem = dst.chunks_exact_mut(16).into_remainder();
+    let next_rem = next_rem.as_chunks::<16>().1;
+    let previous_rem = previous_row.as_chunks::<16>().1;
+    let working_rem = working_row.as_chunks_mut::<16>().1;
+    let dst_rem = dst.as_chunks_mut::<16>().1;
 
     for (((src_next, src_previous), buffer), dst) in next_rem
         .iter()

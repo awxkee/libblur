@@ -78,7 +78,7 @@ pub fn fast_gaussian_blur_image(
             for ((intensity, alpha), raw_buffer) in intensity_plane
                 .iter_mut()
                 .zip(alpha_plane.iter_mut())
-                .zip(raw_buffer.chunks_exact(2))
+                .zip(raw_buffer.as_chunks::<2>().0.iter())
             {
                 *intensity = raw_buffer[0];
                 *alpha = raw_buffer[1];
@@ -111,7 +111,7 @@ pub fn fast_gaussian_blur_image(
             for ((intensity, alpha), raw_buffer) in intensity_plane
                 .iter()
                 .zip(alpha_plane.iter())
-                .zip(new_raw_buffer.chunks_exact_mut(2))
+                .zip(new_raw_buffer.as_chunks_mut::<2>().0.iter_mut())
             {
                 raw_buffer[0] = *intensity;
                 raw_buffer[1] = *alpha;
@@ -185,7 +185,7 @@ pub fn fast_gaussian_blur_image(
             for ((intensity, alpha), raw_buffer) in intensity_plane
                 .iter_mut()
                 .zip(alpha_plane.iter_mut())
-                .zip(raw_buffer.chunks_exact(2))
+                .zip(raw_buffer.as_chunks::<2>().0.iter())
             {
                 *intensity = raw_buffer[0];
                 *alpha = raw_buffer[1];
@@ -215,7 +215,7 @@ pub fn fast_gaussian_blur_image(
             for ((intensity, alpha), raw_buffer) in intensity_plane
                 .iter()
                 .zip(alpha_plane.iter())
-                .zip(new_raw_buffer.chunks_exact_mut(2))
+                .zip(new_raw_buffer.as_chunks_mut::<2>().0.iter_mut())
             {
                 raw_buffer[0] = *intensity;
                 raw_buffer[1] = *alpha;
