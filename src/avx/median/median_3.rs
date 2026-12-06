@@ -316,6 +316,9 @@ fn median_blur_3x3_impl_16(
         x += 8;
     }
 
+    // SIMD loops advance in bytes, so `x` may now point into the middle of a pixel.
+    // The scalar path clamps neighbours per pixel and must start on a pixel boundary.
+    x -= x % channels;
     while x < width - channels {
         match channels {
             1 => {

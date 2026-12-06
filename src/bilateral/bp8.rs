@@ -47,9 +47,19 @@ fn f32_to_q08(x: f32) -> f32 {
     x
 }
 
+/// Allocates a zeroed lookup table directly on the heap.
+///
+/// `Box::new([0f32; 65536])` builds the 256 KiB array on the stack first.
+fn zeroed_table() -> Box<[f32; 65536]> {
+    vec![0f32; 65536]
+        .into_boxed_slice()
+        .try_into()
+        .expect("Table has exactly 65536 elements")
+}
+
 impl BilateralStore {
     pub fn new(kernel: usize, sigma_spatial: f32, sigma_range: f32) -> Self {
-        let mut range = Box::new([0f32; 65536]);
+        let mut range = zeroed_table();
 
         let recip_d_spatial = 1.0 / (2.0 * sigma_spatial * sigma_spatial);
         let recip_d_range = 1.0 / (2.0 * sigma_range * sigma_range);
@@ -69,7 +79,7 @@ impl BilateralStore {
             }
         }
 
-        let mut spatial = Box::new([0f32; 65536]);
+        let mut spatial = zeroed_table();
 
         for px in 0..256 {
             for intensity in 0..256 {
@@ -270,6 +280,7 @@ fn bilateral_filter_impl<const N: usize>(
     edge_modes: EdgeMode2D,
     constant_border: Scalar,
     threading_policy: ThreadingPolicy,
+    allow_simd: bool,
 ) -> Result<(), BlurError> {
     params.validate()?;
     src.check_layout()?;
@@ -313,8 +324,10 @@ fn bilateral_filter_impl<const N: usize>(
         }),
         _ => unimplemented!("Bilateral blur for {} channels is not implemented", N),
     };
+    #[cfg(not(all(target_arch = "aarch64", feature = "neon")))]
+    let _ = allow_simd;
     #[cfg(all(target_arch = "aarch64", feature = "neon"))]
-    {
+    if allow_simd {
         use crate::bilateral::neon::BilateralExecutionUnitNeon;
         _unit = Box::new(BilateralExecutionUnitNeon::<N> {
             arena: arena_cfg,
@@ -349,10 +362,11 @@ impl BilateralBlurParams {
         if self.kernel_size.is_multiple_of(2) {
             return Err(BlurError::OddKernel(self.kernel_size));
         }
-        if self.spatial_sigma <= 0.0 {
+        // NaN must be rejected explicitly: every comparison with NaN is false
+        if self.spatial_sigma.is_nan() || self.spatial_sigma <= 0.0 {
             return Err(BlurError::NegativeOrZeroSigma);
         }
-        if self.range_sigma <= 0.0 {
+        if self.range_sigma.is_nan() || self.range_sigma <= 0.0 {
             return Err(BlurError::NegativeOrZeroSigma);
         }
         Ok(())
@@ -400,6 +414,7 @@ pub fn bilateral_filter(
             edge_modes,
             constant_border,
             threading_policy,
+            true,
         ),
         FastBlurChannels::Channels3 => bilateral_filter_impl::<3>(
             src,
@@ -408,6 +423,7 @@ pub fn bilateral_filter(
             edge_modes,
             constant_border,
             threading_policy,
+            true,
         ),
         FastBlurChannels::Channels4 => bilateral_filter_impl::<4>(
             src,
@@ -416,6 +432,85 @@ pub fn bilateral_filter(
             edge_modes,
             constant_border,
             threading_policy,
+            true,
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::EdgeMode;
+
+    fn pseudo_random(len: usize, seed: u32) -> Vec<u8> {
+        let mut state = seed;
+        (0..len)
+            .map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                (state >> 24) as u8
+            })
+            .collect()
+    }
+
+    fn run<const N: usize>(
+        src: &BlurImage<u8>,
+        params: BilateralBlurParams,
+        allow_simd: bool,
+    ) -> Vec<u8> {
+        let mut dst = BlurImageMut::alloc(src.width, src.height, src.channels);
+        bilateral_filter_impl::<N>(
+            src,
+            &mut dst,
+            params,
+            EdgeMode2D::new(EdgeMode::Reflect101),
+            Scalar::default(),
+            ThreadingPolicy::Single,
+            allow_simd,
+        )
+        .unwrap();
+        dst.data.borrow().to_vec()
+    }
+
+    fn check_matches_scalar<const N: usize>(channels: FastBlurChannels) {
+        for width in 1..=37u32 {
+            for height in [1u32, 2, 5] {
+                for kernel_size in [3usize, 5, 9] {
+                    let data = pseudo_random(
+                        (width * height) as usize * N,
+                        width * 131 + height * 7 + kernel_size as u32,
+                    );
+                    let src = BlurImage::borrow(&data, width, height, channels);
+                    let params = BilateralBlurParams {
+                        kernel_size,
+                        spatial_sigma: 1.5,
+                        range_sigma: 0.2,
+                    };
+                    let simd = run::<N>(&src, params, true);
+                    let scalar = run::<N>(&src, params, false);
+                    for (i, (&a, &b)) in simd.iter().zip(scalar.iter()).enumerate() {
+                        assert!(
+                            a.abs_diff(b) <= 1,
+                            "{width}x{height} cn={N} kernel={kernel_size}: \
+                             byte {i} simd={a} scalar={b}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bilateral_simd_matches_scalar_plane() {
+        check_matches_scalar::<1>(FastBlurChannels::Plane);
+    }
+
+    #[test]
+    fn bilateral_simd_matches_scalar_rgb() {
+        check_matches_scalar::<3>(FastBlurChannels::Channels3);
+    }
+
+    #[test]
+    fn bilateral_simd_matches_scalar_rgba() {
+        check_matches_scalar::<4>(FastBlurChannels::Channels4);
     }
 }

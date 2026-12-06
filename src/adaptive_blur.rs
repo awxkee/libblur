@@ -319,16 +319,20 @@ impl Linearize<u8> for u8 {
                 *dst = lut_table[*src as usize];
             }),
             FastBlurChannels::Channels3 => dst
-                .chunks_exact_mut(3)
-                .zip(source.chunks_exact(3))
+                .as_chunks_mut::<3>()
+                .0
+                .iter_mut()
+                .zip(source.as_chunks::<3>().0.iter())
                 .for_each(|(dst, src)| {
                     dst[0] = lut_table[src[0] as usize];
                     dst[1] = lut_table[src[1] as usize];
                     dst[2] = lut_table[src[2] as usize];
                 }),
             FastBlurChannels::Channels4 => dst
-                .chunks_exact_mut(4)
-                .zip(source.chunks_exact(4))
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(source.as_chunks::<4>().0.iter())
                 .for_each(|(dst, src)| {
                     dst[0] = lut_table[src[0] as usize];
                     dst[1] = lut_table[src[1] as usize];

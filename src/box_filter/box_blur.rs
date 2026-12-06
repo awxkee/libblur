@@ -187,9 +187,11 @@ fn box_blur_horizontal_pass_impl<T, J, const CN: usize>(
                 [half_kernel as usize * CN..(half_kernel as usize * CN + section_length * CN)];
 
             for ((dst, src_previous), src_next) in dst
-                .chunks_exact_mut(CN)
-                .zip(data_section.chunks_exact(CN))
-                .zip(advanced_kernel_part.chunks_exact(CN))
+                .as_chunks_mut::<CN>()
+                .0
+                .iter_mut()
+                .zip(data_section.as_chunks::<CN>().0.iter())
+                .zip(advanced_kernel_part.as_chunks::<CN>().0.iter())
             {
                 for i in 0..CN {
                     dst[i] = (weights[i].cast_() * weight).to_();

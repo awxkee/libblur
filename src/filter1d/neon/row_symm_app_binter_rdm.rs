@@ -330,8 +330,8 @@ fn executor_unit_any<const N: usize>(
         let min_left = half_len.min(width);
         let s_kernel = half_len as i64;
 
-        let left_src = m_src.holder.chunks_exact(4).remainder();
-        let left_dst = m_dst.holder.chunks_exact_mut(4).into_remainder();
+        let left_src = m_src.holder.as_chunks::<4>().1;
+        let left_dst = m_dst.holder.as_chunks_mut::<4>().1;
 
         for (src, dst) in left_src.iter().zip(left_dst.iter_mut()) {
             let dst = &mut **dst;

@@ -43,7 +43,12 @@ pub(crate) fn neon_mul_spectrum_in_place_f32(
         let value1 = &mut value1[..complex_size];
         let other = &other[..complex_size];
 
-        for (dst, kernel) in value1.chunks_exact_mut(8).zip(other.chunks_exact(8)) {
+        for (dst, kernel) in value1
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip(other.as_chunks::<8>().0.iter())
+        {
             let vd0 = vld1q_f32(dst.as_ptr().cast());
             let vd1 = vld1q_f32(dst.get_unchecked(2..).as_ptr().cast());
             let vd2 = vld1q_f32(dst.get_unchecked(4..).as_ptr().cast());
@@ -65,18 +70,23 @@ pub(crate) fn neon_mul_spectrum_in_place_f32(
             vst1q_f32(dst.get_unchecked_mut(6..).as_mut_ptr().cast(), p3);
         }
 
-        let dst_rem = value1.chunks_exact_mut(8).into_remainder();
-        let src_rem = other.chunks_exact(8).remainder();
+        let dst_rem = value1.as_chunks_mut::<8>().1;
+        let src_rem = other.as_chunks::<8>().1;
 
-        for (dst, kernel) in dst_rem.chunks_exact_mut(2).zip(src_rem.chunks_exact(2)) {
+        for (dst, kernel) in dst_rem
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(src_rem.as_chunks::<2>().0.iter())
+        {
             let v0 = vld1q_f32(dst.as_ptr().cast());
             let v1 = vld1q_f32(kernel.as_ptr().cast());
             let p1 = vmulq_f32(mul_complex_f32(v0, v1), v_norm_factor);
             vst1q_f32(dst.as_mut_ptr().cast(), p1);
         }
 
-        let dst_rem = dst_rem.chunks_exact_mut(2).into_remainder();
-        let src_rem = src_rem.chunks_exact(2).remainder();
+        let dst_rem = dst_rem.as_chunks_mut::<2>().1;
+        let src_rem = src_rem.as_chunks::<2>().1;
 
         for (dst, kernel) in dst_rem.iter_mut().zip(src_rem.iter()) {
             let v0 = vld1_f32(dst as *const Complex<f32> as *const f32);

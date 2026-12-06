@@ -58,9 +58,9 @@ fn add_rgb_pixels<const CN: usize>(
         }
         let y_shift = i as usize * src_stride as usize;
         let bytes_offset = y_shift + px;
-        for i in 0..CN {
-            let v0 = unsafe { *src.get_unchecked(bytes_offset + i) };
-            histogram.rgba[i][v0 as usize] += 1;
+        for (c, channel) in histogram.rgba.iter_mut().take(CN).enumerate() {
+            let v0 = unsafe { *src.get_unchecked(bytes_offset + c) };
+            channel[v0 as usize] += 1;
         }
         histogram.n += 1;
     }
@@ -89,9 +89,9 @@ fn remove_rgb_pixels<const CN: usize>(
         }
         let y_shift = i as usize * src_stride as usize;
         let bytes_offset = y_shift + px;
-        for i in 0..CN {
-            let v0 = unsafe { *src.get_unchecked(bytes_offset + i) };
-            histogram.rgba[i][v0 as usize] -= 1;
+        for (c, channel) in histogram.rgba.iter_mut().take(CN).enumerate() {
+            let v0 = unsafe { *src.get_unchecked(bytes_offset + c) };
+            channel[v0 as usize] -= 1;
         }
         histogram.n -= 1;
     }
@@ -445,4 +445,104 @@ pub fn median_blur(
         );
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CHANNELS: [FastBlurChannels; 3] = [
+        FastBlurChannels::Plane,
+        FastBlurChannels::Channels3,
+        FastBlurChannels::Channels4,
+    ];
+
+    fn run(src: &[u8], width: u32, height: u32, cn: FastBlurChannels, radius: u32) -> Vec<u8> {
+        let img = BlurImage::borrow(src, width, height, cn);
+        let mut dst = BlurImageMut::alloc(width, height, cn);
+        median_blur(&img, &mut dst, radius, ThreadingPolicy::Single).unwrap();
+        dst.data.borrow().to_vec()
+    }
+
+    #[test]
+    fn median_images_smaller_than_kernel() {
+        for radius in 1..=4u32 {
+            for width in 1..=9u32 {
+                for height in [1u32, 2, 3, 9] {
+                    for cn in CHANNELS {
+                        let len = (width * height) as usize * cn.channels();
+                        let src = vec![77u8; len];
+                        let dst = run(&src, width, height, cn, radius);
+                        assert!(
+                            dst.iter().all(|&v| v == 77),
+                            "{width}x{height} cn={} radius={radius}",
+                            cn.channels()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The SIMD kernels used for radius 1..=3 replicate the border pixels.
+    #[cfg(any(
+        all(target_arch = "aarch64", feature = "neon"),
+        all(target_arch = "x86_64", feature = "avx")
+    ))]
+    #[test]
+    fn median_simd_matches_clamped_reference() {
+        #[cfg(target_arch = "x86_64")]
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            // Without AVX2 the histogram path is used, which handles borders differently.
+            return;
+        }
+        fn pseudo_random(len: usize, seed: u32) -> Vec<u8> {
+            let mut state = seed;
+            (0..len)
+                .map(|_| {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (state >> 24) as u8
+                })
+                .collect()
+        }
+
+        for radius in 1..=3u32 {
+            for width in 1..=40u32 {
+                for height in [1u32, 2, 5] {
+                    for cn in CHANNELS {
+                        let n = cn.channels();
+                        let src = pseudo_random(
+                            (width * height) as usize * n,
+                            width * 97 + height * 13 + radius,
+                        );
+                        let dst = run(&src, width, height, cn, radius);
+                        let r = radius as i64;
+                        for y in 0..height as i64 {
+                            for x in 0..width as i64 {
+                                for c in 0..n {
+                                    let mut window = Vec::new();
+                                    for dy in -r..=r {
+                                        for dx in -r..=r {
+                                            let sy = (y + dy).clamp(0, height as i64 - 1);
+                                            let sx = (x + dx).clamp(0, width as i64 - 1);
+                                            window.push(
+                                                src[(sy * width as i64 + sx) as usize * n + c],
+                                            );
+                                        }
+                                    }
+                                    window.sort_unstable();
+                                    let expected = window[window.len() / 2];
+                                    let got = dst[(y * width as i64 + x) as usize * n + c];
+                                    assert_eq!(
+                                        got, expected,
+                                        "{width}x{height} cn={n} radius={radius} at ({x},{y},{c})"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

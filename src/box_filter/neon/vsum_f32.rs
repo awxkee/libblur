@@ -38,13 +38,15 @@ pub(crate) fn neon_ring_vertical_row_summ_f32(
     let weight = 1. / (radius as f32 * 2. + 1.);
     let v_weight = unsafe { vdupq_n_f32(weight) };
 
-    let chunks = previous_row.chunks_exact(16).len();
+    let chunks = previous_row.as_chunks::<16>().0.iter().len();
 
     for (((src_next, src_previous), buffer), dst) in next_row
-        .chunks_exact(16)
-        .zip(previous_row.chunks_exact(16))
-        .zip(working_row.chunks_exact_mut(16))
-        .zip(dst.chunks_exact_mut(16))
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .zip(previous_row.as_chunks::<16>().0.iter())
+        .zip(working_row.as_chunks_mut::<16>().0.iter_mut())
+        .zip(dst.as_chunks_mut::<16>().0.iter_mut())
     {
         unsafe {
             let mut weight0 = vld1q_f32(buffer.as_ptr());

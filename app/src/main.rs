@@ -198,7 +198,7 @@ fn main() {
     // let gaussian_kernel = lens_kernel(KernelShape::new(75, 75), 15., 6., 0.5, 0.2).unwrap();
     // let bokeh = generate_complex_bokeh_kernel(35, 30.);
     let start_time = Instant::now();
-    let gaussian_kernel = gaussian_kernel_2d(115. / 6., 115 / 2);
+    let gaussian_kernel = gaussian_kernel_2d(115. / 6., 9 / 2);
     // let  gaussian_kernel = generate_motion_blur_kernel(75, 75.);
     // let gaussian_kernel = complex_gaussian_kernel(75., 0.75, 5.);
 
@@ -214,14 +214,14 @@ fn main() {
     // )
     // .unwrap();
 
-    fast_bilateral_filter(
-        &cvt.to_immutable_ref(),
-        &mut dst_image,
-        7.,
-        5.,
-        ThreadingPolicy::Single,
-    )
-    .unwrap();
+    // fast_bilateral_filter(
+    //     &cvt.to_immutable_ref(),
+    //     &mut dst_image,
+    //     7.,
+    //     5.,
+    //     ThreadingPolicy::Single,
+    // )
+    // .unwrap();
 
     // bilateral_filter(
     //     &cvt.to_immutable_ref(),
@@ -264,23 +264,23 @@ fn main() {
 
     // cvt = qq.gamma8(TransferFunction::Srgb, false).unwrap();
 
-    // for i in 0..10 {
-    //     let start_time = Instant::now();
-    //     filter_2d_rgb_fft::<u8, f32>(
-    //         &cvt.to_immutable_ref(),
-    //         &mut dst_image,
-    //         &gaussian_kernel,
-    //         KernelShape::new(115, 115),
-    //         EdgeMode::Clamp.as_2d(),
-    //         Scalar::default(),
-    //         ThreadingPolicy::Adaptive,
-    //     )
-    //     .unwrap();
-    //     println!(
-    //         "libblur::filter_2d_rgba_fft MultiThreading: {:?}",
-    //         start_time.elapsed()
-    //     );
-    // }
+    for i in 0..10 {
+        let start_time = Instant::now();
+        filter_2d_rgb_fft::<u8, f32>(
+            &cvt.to_immutable_ref(),
+            &mut dst_image,
+            &gaussian_kernel,
+            KernelShape::new(9, 9),
+            EdgeMode::Clamp.as_2d(),
+            Scalar::default(),
+            ThreadingPolicy::Adaptive,
+        )
+        .unwrap();
+        println!(
+            "libblur::filter_2d_rgba_fft MultiThreading: {:?}",
+            start_time.elapsed()
+        );
+    }
     // for dst in dst_image.data.borrow_mut().chunks_exact_mut(4) {
     //     dst[3] = 255;
     // }

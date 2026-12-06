@@ -38,13 +38,15 @@ pub(crate) fn neon_ring_vertical_row_summ(
     let weight = 1. / (radius as f32 * 2. + 1.);
     let v_weight = unsafe { vdupq_n_f32(weight) };
 
-    let chunks = previous_row.chunks_exact(16).len();
+    let chunks = previous_row.as_chunks::<16>().0.iter().len();
 
     for (((src_next, src_previous), buffer), dst) in next_row
-        .chunks_exact(16)
-        .zip(previous_row.chunks_exact(16))
-        .zip(working_row.chunks_exact_mut(16))
-        .zip(dst.chunks_exact_mut(16))
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .zip(previous_row.as_chunks::<16>().0.iter())
+        .zip(working_row.as_chunks_mut::<16>().0.iter_mut())
+        .zip(dst.as_chunks_mut::<16>().0.iter_mut())
     {
         unsafe {
             let mut weight0 = vld1q_u32(buffer.as_ptr());
@@ -140,10 +142,12 @@ pub(crate) fn neon_ring_vertical_row_summ_rdm_impl(
     let v_weight = unsafe { vdupq_n_s32(weight) };
 
     for (((src_next, src_previous), buffer), dst) in next_row
-        .chunks_exact(16)
-        .zip(previous_row.chunks_exact(16))
-        .zip(working_row.chunks_exact_mut(16))
-        .zip(dst.chunks_exact_mut(16))
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .zip(previous_row.as_chunks::<16>().0.iter())
+        .zip(working_row.as_chunks_mut::<16>().0.iter_mut())
+        .zip(dst.as_chunks_mut::<16>().0.iter_mut())
     {
         unsafe {
             let mut weight0 = vld1q_u32(buffer.as_ptr());
@@ -195,10 +199,10 @@ pub(crate) fn neon_ring_vertical_row_summ_rdm_impl(
         }
     }
 
-    let next_rem = next_row.chunks_exact(16).remainder();
-    let previous_rem = previous_row.chunks_exact(16).remainder();
-    let working_rem = working_row.chunks_exact_mut(16).into_remainder();
-    let dst_rem = dst.chunks_exact_mut(16).into_remainder();
+    let next_rem = next_row.as_chunks::<16>().1;
+    let previous_rem = previous_row.as_chunks::<16>().1;
+    let working_rem = working_row.as_chunks_mut::<16>().1;
+    let dst_rem = dst.as_chunks_mut::<16>().1;
 
     for (((src_next, src_previous), buffer), dst) in next_rem
         .iter()

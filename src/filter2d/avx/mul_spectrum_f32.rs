@@ -80,7 +80,12 @@ unsafe fn mul_spectrum_in_place_f32_impl(
         let value1 = &mut value1[..complex_size];
         let other = &other[..complex_size];
 
-        for (dst, kernel) in value1.chunks_exact_mut(16).zip(other.chunks_exact(16)) {
+        for (dst, kernel) in value1
+            .as_chunks_mut::<16>()
+            .0
+            .iter_mut()
+            .zip(other.as_chunks::<16>().0.iter())
+        {
             let vd0 = _mm256_loadu_ps(dst.as_ptr().cast());
             let vd1 = _mm256_loadu_ps(dst.get_unchecked(4..).as_ptr().cast());
             let vd2 = _mm256_loadu_ps(dst.get_unchecked(8..).as_ptr().cast());
@@ -107,10 +112,15 @@ unsafe fn mul_spectrum_in_place_f32_impl(
             _mm256_storeu_ps(dst.get_unchecked_mut(12..).as_mut_ptr().cast(), d3);
         }
 
-        let dst_rem = value1.chunks_exact_mut(16).into_remainder();
-        let src_rem = other.chunks_exact(16).remainder();
+        let dst_rem = value1.as_chunks_mut::<16>().1;
+        let src_rem = other.as_chunks::<16>().1;
 
-        for (dst, kernel) in dst_rem.chunks_exact_mut(4).zip(src_rem.chunks_exact(4)) {
+        for (dst, kernel) in dst_rem
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src_rem.as_chunks::<4>().0.iter())
+        {
             let a0 = _mm256_loadu_ps(dst.as_ptr().cast());
             let b0 = _mm256_loadu_ps(kernel.as_ptr().cast());
 
@@ -119,8 +129,8 @@ unsafe fn mul_spectrum_in_place_f32_impl(
             _mm256_storeu_ps(dst.as_mut_ptr().cast(), d0);
         }
 
-        let dst_rem = dst_rem.chunks_exact_mut(4).into_remainder();
-        let src_rem = src_rem.chunks_exact(4).remainder();
+        let dst_rem = dst_rem.as_chunks_mut::<4>().1;
+        let src_rem = src_rem.as_chunks::<4>().1;
 
         for (dst, kernel) in dst_rem.iter_mut().zip(src_rem.iter()) {
             let v0 = _mm_loadu_si64(dst as *const Complex<f32> as *const _);

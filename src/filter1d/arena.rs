@@ -410,7 +410,7 @@ where
         *dst = *src;
     }
 
-    for (x, dst) in (0..pad_w).zip(row.chunks_exact_mut(CN)) {
+    for (x, dst) in (0..pad_w).zip(row.as_chunks_mut::<CN>().0.iter_mut()) {
         match border_mode {
             EdgeMode::Clamp => {
                 let old_x = x.saturating_sub(pad_w).min(image_size.width - 1);
@@ -453,8 +453,8 @@ where
         }
     }
 
-    for (x, dst) in
-        (image_size.width..(image_size.width + pad_w)).zip(row.chunks_exact_mut(CN).rev())
+    for (x, dst) in (image_size.width..(image_size.width + pad_w))
+        .zip(row.as_chunks_mut::<CN>().0.iter_mut().rev())
     {
         match border_mode {
             EdgeMode::Clamp => {
@@ -638,7 +638,7 @@ where
     let top_pad_stride = image_size.width * CN;
 
     for (ky, dst) in (0..pad_h).zip(top_pad.chunks_exact_mut(top_pad_stride)) {
-        for (kx, dst) in (0..image_size.width).zip(dst.chunks_exact_mut(CN)) {
+        for (kx, dst) in (0..image_size.width).zip(dst.as_chunks_mut::<CN>().0.iter_mut()) {
             match border_mode {
                 EdgeMode::Clamp => {
                     let y = ky.saturating_sub(pad_h).min(image_size.height - 1);
@@ -687,7 +687,7 @@ where
     let bottom_iter_dst = bottom_pad.chunks_exact_mut(top_pad_stride);
 
     for (ky, dst) in (0..pad_h).zip(bottom_iter_dst) {
-        for (kx, dst) in (0..image_size.width).zip(dst.chunks_exact_mut(CN)) {
+        for (kx, dst) in (0..image_size.width).zip(dst.as_chunks_mut::<CN>().0.iter_mut()) {
             match border_mode {
                 EdgeMode::Clamp => {
                     let y = (ky + image_size.height).min(image_size.height - 1);
