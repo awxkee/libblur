@@ -453,8 +453,9 @@ where
         }
     }
 
+    let right_pad_start = pad_w + image_size.width;
     for (x, dst) in (image_size.width..(image_size.width + pad_w))
-        .zip(row.as_chunks_mut::<CN>().0.iter_mut().rev())
+        .zip(row.as_chunks_mut::<CN>().0[right_pad_start..].iter_mut())
     {
         match border_mode {
             EdgeMode::Clamp => {
