@@ -187,12 +187,4 @@ impl<T: Copy + Debug + Default, const N: usize> CowScratch<T, N> {
             Self::Heap(v) => v,
         }
     }
-
-    pub(crate) fn get_or_unwrap_mut(&mut self) -> &mut [T] {
-        match self {
-            Self::Uninit => panic!("CowScratch is uninitialized"),
-            Self::Stack(buf, len) => &mut buf[..*len],
-            Self::Heap(v) => v,
-        }
-    }
 }

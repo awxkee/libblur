@@ -337,7 +337,7 @@ where
 
 /// Fills `row` with the per-channel border constant.
 #[inline]
-fn write_constant_row<T, const N: usize>(row: &mut [T], border_constant: Scalar)
+pub(crate) fn write_constant_row<T, const N: usize>(row: &mut [T], border_constant: Scalar)
 where
     T: Copy + 'static,
     f64: PrimitiveCast<T>,

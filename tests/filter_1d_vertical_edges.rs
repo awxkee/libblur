@@ -25,16 +25,19 @@
 // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-//! Vertical edge handling of [`filter_1d_exact`].
+//! Vertical edge handling of [`filter_1d_exact`] and [`filter_1d_approx`].
 //!
 //! Kernels of at most 61 taps run through the sliding-buffer implementation,
 //! longer kernels through the padded-arena implementation. Both have to honour
 //! `EdgeMode2D::vertical` in the same way, so every case here is checked against
-//! an independent scalar reference derived from the documented edge rules.
+//! an independent scalar reference derived from the documented edge rules. The
+//! fixed-point path is checked against the exact path and against hand-computed
+//! values, with a tolerance that covers its quantisation.
 
 use libblur::{
-    BlurImage, BlurImageMut, EdgeMode, EdgeMode2D, FastBlurChannels, Scalar, ThreadingPolicy,
-    filter_1d_exact,
+    BlurImage, BlurImageMut, ConvolutionMode, EdgeMode, EdgeMode2D, FastBlurChannels,
+    GaussianBlurParams, Scalar, ThreadingPolicy, filter_1d_approx, filter_1d_exact,
+    gaussian_blur_u16, gaussian_kernel_1d,
 };
 use std::num::NonZeroUsize;
 
@@ -411,6 +414,298 @@ fn uniform_edge_modes_match_reference() {
                 ThreadingPolicy::Fixed(NonZeroUsize::new(3).unwrap()),
                 &what,
             );
+        }
+    }
+}
+
+// ── fixed-point path ─────────────────────────────────────────────────────────
+
+#[allow(clippy::too_many_arguments)]
+fn run_approx<const N: usize>(
+    width: usize,
+    height: usize,
+    src: &[u16],
+    row_kernel: &[f32],
+    column_kernel: &[f32],
+    modes: EdgeMode2D,
+    border: Scalar,
+    threading: ThreadingPolicy,
+) -> Vec<u16> {
+    let channels = fast_channels(N);
+    let image = BlurImage::borrow(src, width as u32, height as u32, channels);
+    let mut dst = vec![0u16; src.len()];
+    {
+        let mut dst_mut = BlurImageMut::borrow(&mut dst, width as u32, height as u32, channels);
+        filter_1d_approx::<u16, f32, u32, N>(
+            &image,
+            &mut dst_mut,
+            row_kernel,
+            column_kernel,
+            modes,
+            border,
+            threading,
+        )
+        .unwrap();
+    }
+    dst
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_exact_u16<const N: usize>(
+    width: usize,
+    height: usize,
+    src: &[u16],
+    row_kernel: &[f32],
+    column_kernel: &[f32],
+    modes: EdgeMode2D,
+    border: Scalar,
+    threading: ThreadingPolicy,
+) -> Vec<u16> {
+    let channels = fast_channels(N);
+    let image = BlurImage::borrow(src, width as u32, height as u32, channels);
+    let mut dst = vec![0u16; src.len()];
+    {
+        let mut dst_mut = BlurImageMut::borrow(&mut dst, width as u32, height as u32, channels);
+        filter_1d_exact::<u16, f32, N>(
+            &image,
+            &mut dst_mut,
+            row_kernel,
+            column_kernel,
+            modes,
+            border,
+            threading,
+        )
+        .unwrap();
+    }
+    dst
+}
+
+fn test_image_u16(width: usize, height: usize, channels: usize) -> Vec<u16> {
+    (0..width * height * channels)
+        .map(|i| {
+            let c = i % channels;
+            let x = (i / channels) % width;
+            let y = i / (channels * width);
+            (2000 + (x * 137 + y * 271 + c * 53) % 4000) as u16
+        })
+        .collect()
+}
+
+/// A 1x1 `u16` image under `Constant` (zero) must lose every tap outside the
+/// image on both axes. With `[0.25, 0.5, 0.25]` that is `65535 * 0.5 * 0.5`.
+#[test]
+fn approx_vertical_zero_1x1() {
+    let kernel = [0.25f32, 0.5, 0.25];
+    let modes = EdgeMode2D::anisotropy(EdgeMode::Constant, EdgeMode::Constant);
+    let src = [65535u16];
+
+    for (label, threading) in [
+        ("single", ThreadingPolicy::Single),
+        (
+            "threaded",
+            ThreadingPolicy::Fixed(NonZeroUsize::new(2).unwrap()),
+        ),
+    ] {
+        let got = run_approx::<1>(
+            1,
+            1,
+            &src,
+            &kernel,
+            &kernel,
+            modes,
+            Scalar::default(),
+            threading,
+        );
+        assert!(
+            (got[0] as i32 - 16384).abs() <= 4,
+            "{label}: got {}, expected about 16384",
+            got[0]
+        );
+    }
+}
+
+/// The same hand-computed 3x3 matrix as the exact path, within the fixed-point
+/// quantisation tolerance.
+#[test]
+fn approx_vertical_zero_3x3() {
+    let kernel = [0.25f32, 0.5, 0.25];
+    let modes = EdgeMode2D::anisotropy(EdgeMode::Constant, EdgeMode::Constant);
+    let src = vec![65535u16; 9];
+
+    #[rustfmt::skip]
+    let want = [
+        [36863i32, 49151, 36863],
+        [49151, 65535, 49151],
+        [36863, 49151, 36863],
+    ];
+
+    for (label, threading) in [
+        ("single", ThreadingPolicy::Single),
+        (
+            "threaded",
+            ThreadingPolicy::Fixed(NonZeroUsize::new(2).unwrap()),
+        ),
+    ] {
+        let got = run_approx::<1>(
+            3,
+            3,
+            &src,
+            &kernel,
+            &kernel,
+            modes,
+            Scalar::default(),
+            threading,
+        );
+        for (y, row) in want.iter().enumerate() {
+            for (x, &expected) in row.iter().enumerate() {
+                let actual = got[y * 3 + x] as i32;
+                assert!(
+                    (actual - expected).abs() <= 8,
+                    "{label}: sample ({x}, {y}) is {actual}, expected {expected}"
+                );
+            }
+        }
+    }
+}
+
+/// The reported citra shape: 1x1, one channel, `u16` Gaussian with `Zero`.
+/// Checked against the kernel's centre weight, not against the other path.
+#[test]
+fn approx_gaussian_u16_1x1_zero() {
+    let params = GaussianBlurParams::new(7, 2.0);
+    let modes = EdgeMode2D::anisotropy(EdgeMode::Constant, EdgeMode::Constant);
+    let src = [65535u16];
+
+    let kernel = gaussian_kernel_1d(7, 2.0);
+    let centre = kernel[3];
+    let expected = (65535.0f32 * centre * centre).round();
+
+    let image = BlurImage::borrow(&src, 1, 1, FastBlurChannels::Plane);
+    let mut exact = [0u16; 1];
+    let mut approx = [0u16; 1];
+    {
+        let mut dst = BlurImageMut::borrow(&mut exact, 1, 1, FastBlurChannels::Plane);
+        gaussian_blur_u16(
+            &image,
+            &mut dst,
+            params,
+            modes,
+            ThreadingPolicy::Single,
+            ConvolutionMode::Exact,
+        )
+        .unwrap();
+    }
+    {
+        let mut dst = BlurImageMut::borrow(&mut approx, 1, 1, FastBlurChannels::Plane);
+        gaussian_blur_u16(
+            &image,
+            &mut dst,
+            params,
+            modes,
+            ThreadingPolicy::Single,
+            ConvolutionMode::FixedPoint,
+        )
+        .unwrap();
+    }
+
+    assert!(
+        (exact[0] as f32 - expected).abs() <= 3.0,
+        "exact {} vs expected {expected}",
+        exact[0]
+    );
+    assert!(
+        (approx[0] as f32 - expected).abs() <= 64.0,
+        "fixed point {} vs expected {expected}",
+        approx[0]
+    );
+}
+
+fn check_approx_vs_exact<const N: usize>(
+    width: usize,
+    height: usize,
+    row_kernel: &[f32],
+    column_kernel: &[f32],
+    modes: EdgeMode2D,
+    threading: ThreadingPolicy,
+    what: &str,
+) {
+    let src = test_image_u16(width, height, N);
+    let border = Scalar::default();
+    let exact = run_exact_u16::<N>(
+        width,
+        height,
+        &src,
+        row_kernel,
+        column_kernel,
+        modes,
+        border,
+        threading,
+    );
+    let approx = run_approx::<N>(
+        width,
+        height,
+        &src,
+        row_kernel,
+        column_kernel,
+        modes,
+        border,
+        threading,
+    );
+    for (i, (&a, &e)) in approx.iter().zip(exact.iter()).enumerate() {
+        let delta = (a as i32 - e as i32).abs();
+        assert!(
+            delta <= 64,
+            "{what}: sample {i} fixed point {a}, exact {e} (delta {delta})"
+        );
+    }
+}
+
+/// The fixed-point path must follow the exact path for every vertical edge mode
+/// on both sides of the sliding-buffer cutoff.
+#[test]
+fn approx_vertical_edge_modes_match_exact() {
+    let width = 6usize;
+    let height = 34usize;
+    let row_kernel = asymmetric_kernel(3);
+
+    for vertical in [
+        EdgeMode::Clamp,
+        EdgeMode::Wrap,
+        EdgeMode::Reflect,
+        EdgeMode::Reflect101,
+        EdgeMode::Constant,
+    ] {
+        for &taps in &[3usize, 9, 61, 63] {
+            let column_kernel = asymmetric_kernel(taps);
+            let modes = EdgeMode2D::anisotropy(EdgeMode::Clamp, vertical);
+            for (thread_label, threading) in [
+                ("single", ThreadingPolicy::Single),
+                (
+                    "threaded",
+                    ThreadingPolicy::Fixed(NonZeroUsize::new(2).unwrap()),
+                ),
+            ] {
+                let what = format!("{vertical:?}, {taps} taps, {thread_label}, 1 channel");
+                check_approx_vs_exact::<1>(
+                    width,
+                    height,
+                    &row_kernel,
+                    &column_kernel,
+                    modes,
+                    threading,
+                    &what,
+                );
+                let what = format!("{vertical:?}, {taps} taps, {thread_label}, 3 channels");
+                check_approx_vs_exact::<3>(
+                    width,
+                    height,
+                    &row_kernel,
+                    &column_kernel,
+                    modes,
+                    threading,
+                    &what,
+                );
+            }
         }
     }
 }
