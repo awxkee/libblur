@@ -1,0 +1,416 @@
+// Copyright (c) Radzivon Bartoshyk. All rights reserved.
+//
+// Redistribution and use in source and binary forms, with or without modification,
+// are permitted provided that the following conditions are met:
+//
+// 1.  Redistributions of source code must retain the above copyright notice, this
+// list of conditions and the following disclaimer.
+//
+// 2.  Redistributions in binary form must reproduce the above copyright notice,
+// this list of conditions and the following disclaimer in the documentation
+// and/or other materials provided with the distribution.
+//
+// 3.  Neither the name of the copyright holder nor the names of its
+// contributors may be used to endorse or promote products derived from
+// this software without specific prior written permission.
+//
+// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+// SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+// CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+// OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+//! Vertical edge handling of [`filter_1d_exact`].
+//!
+//! Kernels of at most 61 taps run through the sliding-buffer implementation,
+//! longer kernels through the padded-arena implementation. Both have to honour
+//! `EdgeMode2D::vertical` in the same way, so every case here is checked against
+//! an independent scalar reference derived from the documented edge rules.
+
+use libblur::{
+    BlurImage, BlurImageMut, EdgeMode, EdgeMode2D, FastBlurChannels, Scalar, ThreadingPolicy,
+    filter_1d_exact,
+};
+use std::num::NonZeroUsize;
+
+const EPS: f32 = 1e-4;
+
+/// Resolves a one-dimensional index with the documented edge rules.
+///
+/// `None` means "outside the image, use the border constant".
+fn edge_index(i: i64, n: i64, mode: EdgeMode) -> Option<usize> {
+    match mode {
+        EdgeMode::Clamp => Some(i.clamp(0, n - 1) as usize),
+        EdgeMode::Wrap => Some(i.rem_euclid(n) as usize),
+        EdgeMode::Reflect => {
+            // fedcba|abcdefgh|hgfedcb
+            let period = 2 * n;
+            let m = i.rem_euclid(period);
+            Some(if m >= n {
+                (period - m - 1) as usize
+            } else {
+                m as usize
+            })
+        }
+        EdgeMode::Reflect101 => {
+            // gfedcb|abcdefgh|gfedcba
+            if n == 1 {
+                return Some(0);
+            }
+            let period = 2 * (n - 1);
+            let m = i.rem_euclid(period);
+            Some(if m >= n {
+                (period - m) as usize
+            } else {
+                m as usize
+            })
+        }
+        EdgeMode::Constant => {
+            if i >= 0 && i < n {
+                Some(i as usize)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Scalar separable convolution.
+///
+/// The horizontal pass is applied to the image rows with `horizontal` edge
+/// rules. Out-of-image rows in the vertical pass are either a row of the
+/// horizontally filtered image chosen by the vertical edge rule, or, for
+/// `EdgeMode::Constant`, the border constant itself.
+#[allow(clippy::too_many_arguments)]
+fn reference(
+    src: &[f32],
+    width: usize,
+    height: usize,
+    channels: usize,
+    row_kernel: &[f32],
+    column_kernel: &[f32],
+    horizontal: EdgeMode,
+    vertical: EdgeMode,
+    border: &[f64],
+) -> Vec<f32> {
+    let row_half = row_kernel.len() / 2;
+    let column_half = column_kernel.len() / 2;
+
+    let mut horiz = vec![0f32; src.len()];
+    for y in 0..height {
+        for x in 0..width {
+            for c in 0..channels {
+                let mut acc = 0f32;
+                for (k, &weight) in row_kernel.iter().enumerate() {
+                    let sx = x as i64 + k as i64 - row_half as i64;
+                    let sample = match edge_index(sx, width as i64, horizontal) {
+                        Some(ix) => src[(y * width + ix) * channels + c],
+                        None => border[c] as f32,
+                    };
+                    acc += weight * sample;
+                }
+                horiz[(y * width + x) * channels + c] = acc;
+            }
+        }
+    }
+
+    let mut out = vec![0f32; src.len()];
+    for y in 0..height {
+        for x in 0..width {
+            for c in 0..channels {
+                let mut acc = 0f32;
+                for (k, &weight) in column_kernel.iter().enumerate() {
+                    let sy = y as i64 + k as i64 - column_half as i64;
+                    let sample = match edge_index(sy, height as i64, vertical) {
+                        Some(iy) => horiz[(iy * width + x) * channels + c],
+                        None => border[c] as f32,
+                    };
+                    acc += weight * sample;
+                }
+                out[(y * width + x) * channels + c] = acc;
+            }
+        }
+    }
+    out
+}
+
+fn fast_channels(channels: usize) -> FastBlurChannels {
+    match channels {
+        1 => FastBlurChannels::Plane,
+        3 => FastBlurChannels::Channels3,
+        4 => FastBlurChannels::Channels4,
+        other => panic!("unsupported channel count {other}"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run<const N: usize>(
+    width: usize,
+    height: usize,
+    src: &[f32],
+    row_kernel: &[f32],
+    column_kernel: &[f32],
+    modes: EdgeMode2D,
+    border: Scalar,
+    threading: ThreadingPolicy,
+) -> Vec<f32> {
+    let channels = fast_channels(N);
+    let image = BlurImage::borrow(src, width as u32, height as u32, channels);
+    let mut dst = vec![0f32; src.len()];
+    {
+        let mut dst_mut = BlurImageMut::borrow(&mut dst, width as u32, height as u32, channels);
+        filter_1d_exact::<f32, f32, N>(
+            &image,
+            &mut dst_mut,
+            row_kernel,
+            column_kernel,
+            modes,
+            border,
+            threading,
+        )
+        .unwrap();
+    }
+    dst
+}
+
+/// Deterministic asymmetric normalized kernel, so tap order matters.
+fn asymmetric_kernel(len: usize) -> Vec<f32> {
+    let mut kernel: Vec<f32> = (0..len).map(|i| (((i * 7 + 3) % 11) + 1) as f32).collect();
+    let sum: f32 = kernel.iter().sum();
+    for value in kernel.iter_mut() {
+        *value /= sum;
+    }
+    kernel
+}
+
+/// Deterministic image with variation along both axes and channels.
+fn test_image(width: usize, height: usize, channels: usize) -> Vec<f32> {
+    (0..width * height * channels)
+        .map(|i| {
+            let c = i % channels;
+            let x = (i / channels) % width;
+            let y = i / (channels * width);
+            (((x * 13 + y * 29 + c * 7) % 37) as f32 + 1.0) / 40.0
+        })
+        .collect()
+}
+
+fn assert_close(got: &[f32], want: &[f32], what: &str) {
+    assert_eq!(got.len(), want.len(), "{what}: length mismatch");
+    for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!(
+            (g - w).abs() <= EPS,
+            "{what}: sample {i} is {g}, expected {w} (delta {})",
+            (g - w).abs()
+        );
+    }
+}
+
+fn check<const N: usize>(
+    width: usize,
+    height: usize,
+    row_kernel: &[f32],
+    column_kernel: &[f32],
+    modes: EdgeMode2D,
+    border: Scalar,
+    threading: ThreadingPolicy,
+    what: &str,
+) {
+    let src = test_image(width, height, N);
+    let got = run::<N>(
+        width,
+        height,
+        &src,
+        row_kernel,
+        column_kernel,
+        modes,
+        border,
+        threading,
+    );
+    let border = [border.v0, border.v1, border.v2, border.v3];
+    let want = reference(
+        &src,
+        width,
+        height,
+        N,
+        row_kernel,
+        column_kernel,
+        modes.horizontal,
+        modes.vertical,
+        &border,
+    );
+    assert_close(&got, &want, what);
+}
+
+/// Reproduces the reported corner: 4x5 constant 0.5, `Constant` border 0 on
+/// both axes, five-tap kernel `[0.1, 0.2, 0.4, 0.2, 0.1]`.
+///
+/// Every row is the horizontal result `[0.35, 0.45, 0.45, 0.35]`; the vertical
+/// pass with a zero border then weights the three visible rows with 0.4, 0.2
+/// and 0.1. The top-left corner is `0.35 * 0.7 = 0.245`, not `0.35`.
+#[test]
+fn vertical_zero_corner_is_0_245() {
+    let width = 4usize;
+    let height = 5usize;
+    let src = vec![0.5f32; width * height];
+    let kernel = [0.1f32, 0.2, 0.4, 0.2, 0.1];
+    let modes = EdgeMode2D::anisotropy(EdgeMode::Constant, EdgeMode::Constant);
+    let border = Scalar::dup(0.0);
+
+    #[rustfmt::skip]
+    let want = [
+        [0.245f32, 0.315, 0.315, 0.245],
+        [0.315, 0.405, 0.405, 0.315],
+        [0.35, 0.45, 0.45, 0.35],
+        [0.315, 0.405, 0.405, 0.315],
+        [0.245, 0.315, 0.315, 0.245],
+    ];
+
+    for (label, threading) in [
+        ("single", ThreadingPolicy::Single),
+        (
+            "threaded",
+            ThreadingPolicy::Fixed(NonZeroUsize::new(2).unwrap()),
+        ),
+    ] {
+        let got = run::<1>(
+            width, height, &src, &kernel, &kernel, modes, border, threading,
+        );
+        for (y, row) in want.iter().enumerate() {
+            for (x, &expected) in row.iter().enumerate() {
+                let actual = got[y * width + x];
+                assert!(
+                    (actual - expected).abs() <= 1e-5,
+                    "{label}: sample ({x}, {y}) is {actual}, expected {expected}"
+                );
+            }
+        }
+    }
+}
+
+/// `Constant` above and below the image must use the border scalar, not the
+/// nearest edge row. With a one-pixel-wide image the horizontal `Clamp` pass
+/// is the identity, so the expected values are exact hand computations.
+#[test]
+fn vertical_constant_uses_border_scalar_above_and_below() {
+    let width = 1usize;
+    let height = 3usize;
+    let src = [0.2f32, 0.6, 1.0];
+    let kernel = [0.25f32, 0.5, 0.25];
+    let modes = EdgeMode2D::anisotropy(EdgeMode::Clamp, EdgeMode::Constant);
+    let border = Scalar::dup(0.1);
+
+    let want = [0.275f32, 0.6, 0.675];
+    for (label, threading) in [
+        ("single", ThreadingPolicy::Single),
+        (
+            "threaded",
+            ThreadingPolicy::Fixed(NonZeroUsize::new(2).unwrap()),
+        ),
+    ] {
+        let got = run::<1>(
+            width, height, &src, &kernel, &kernel, modes, border, threading,
+        );
+        for (y, &expected) in want.iter().enumerate() {
+            assert!(
+                (got[y] - expected).abs() <= 1e-5,
+                "{label}: row {y} is {}, expected {expected}",
+                got[y]
+            );
+        }
+    }
+}
+
+/// All vertical edge modes, kernels on both sides of the sliding-buffer cutoff
+/// (61 taps), single- and multi-threaded, one and three channels.
+#[test]
+fn vertical_edge_modes_match_reference() {
+    let width = 6usize;
+    // Tall enough that a 63-tap kernel stays within one reflection period.
+    let height = 34usize;
+    let modes = [
+        EdgeMode::Clamp,
+        EdgeMode::Wrap,
+        EdgeMode::Reflect,
+        EdgeMode::Reflect101,
+        EdgeMode::Constant,
+    ];
+    let row_kernel = asymmetric_kernel(3);
+    let border = Scalar::new(0.15, 0.35, 0.55, 0.75);
+
+    for &vertical in &modes {
+        for &taps in &[3usize, 9, 61, 63] {
+            let column_kernel = asymmetric_kernel(taps);
+            let edge_modes = EdgeMode2D::anisotropy(EdgeMode::Clamp, vertical);
+            for (thread_label, threading) in [
+                ("single", ThreadingPolicy::Single),
+                (
+                    "threaded",
+                    ThreadingPolicy::Fixed(NonZeroUsize::new(2).unwrap()),
+                ),
+            ] {
+                let what = format!("{vertical:?}, {taps} taps, {thread_label}, 1 channel");
+                check::<1>(
+                    width,
+                    height,
+                    &row_kernel,
+                    &column_kernel,
+                    edge_modes,
+                    border,
+                    threading,
+                    &what,
+                );
+                let what = format!("{vertical:?}, {taps} taps, {thread_label}, 3 channels");
+                check::<3>(
+                    width,
+                    height,
+                    &row_kernel,
+                    &column_kernel,
+                    edge_modes,
+                    border,
+                    threading,
+                    &what,
+                );
+            }
+        }
+    }
+}
+
+/// Same matrix with both axes set to the same mode, which is the common case
+/// for `EdgeMode2D::new`.
+#[test]
+fn uniform_edge_modes_match_reference() {
+    // Large enough on both axes that a 63-tap kernel stays within one
+    // reflection period.
+    let width = 34usize;
+    let height = 34usize;
+    let border = Scalar::new(0.05, 0.25, 0.45, 0.65);
+
+    for mode in [
+        EdgeMode::Clamp,
+        EdgeMode::Wrap,
+        EdgeMode::Reflect,
+        EdgeMode::Reflect101,
+        EdgeMode::Constant,
+    ] {
+        for &taps in &[3usize, 61, 63] {
+            let kernel = asymmetric_kernel(taps);
+            let what = format!("{mode:?}, {taps} taps, both axes, 3 channels");
+            check::<3>(
+                width,
+                height,
+                &kernel,
+                &kernel,
+                EdgeMode2D::new(mode),
+                border,
+                ThreadingPolicy::Fixed(NonZeroUsize::new(3).unwrap()),
+                &what,
+            );
+        }
+    }
+}
