@@ -191,7 +191,7 @@ where
     let src_stride = image_size.width * N;
     let dst_stride = destination.row_stride() as usize;
 
-    let mut _dest_slice = destination.projected();
+    let mut _dest_slice = destination.projected_channels(N);
 
     let mut _processed_y = 0usize;
 
@@ -612,7 +612,7 @@ where
 
     if thread_count > 1 {
         destination
-            .projected()
+            .projected_channels(N)
             .tb_par_chunks_mut(dest_stride * tile_size as usize)
             .for_each_enumerated(&pool, |cy, dst_rows| {
                 // the last row of the image is not padded to the full stride
@@ -620,7 +620,7 @@ where
                 filter_tile(cy * tile_size as usize, rows_count, dst_rows).unwrap();
             });
     } else {
-        filter_tile(0, image_size.height, destination.projected())?;
+        filter_tile(0, image_size.height, destination.projected_channels(N))?;
     }
 
     Ok(())
