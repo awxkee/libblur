@@ -338,7 +338,15 @@ impl<'a, T: Clone + Copy + Default + Debug> BlurImageMut<'a, T> {
     }
 
     pub fn projected(&mut self) -> &mut [T] {
-        let cn = self.channels.channels();
+        self.projected_channels(self.channels.channels())
+    }
+
+    /// Like [`Self::projected`], but sizes the last row from `cn` channels.
+    ///
+    /// Filters generic over the channel count pass their `N` here, because
+    /// `FastBlurChannels` cannot name every count (an image with 2 or 5
+    /// channels is tagged `Plane`, and its stride carries the real count).
+    pub(crate) fn projected_channels(&mut self, cn: usize) -> &mut [T] {
         let total_size =
             self.row_stride() as usize * (self.height as usize - 1) + self.width as usize * cn;
         &mut self.data.borrow_mut()[..total_size]
