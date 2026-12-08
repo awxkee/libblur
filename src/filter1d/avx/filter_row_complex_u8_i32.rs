@@ -71,7 +71,7 @@ pub(crate) fn widen_mul256(a: __m256i, b: __m256i) -> (__m256i, __m256i) {
 fn v_interleave_i16x8(a: __m256i, b: __m256i) -> (__m256i, __m256i) {
     unsafe {
         let xy_l = _mm256_unpacklo_epi16(a, b);
-        let xy_h = _mm256_unpacklo_epi16(a, b);
+        let xy_h = _mm256_unpackhi_epi16(a, b);
 
         let xy0 = _mm256_permute2x128_si256::<32>(xy_l, xy_h);
         let xy1 = _mm256_permute2x128_si256::<49>(xy_l, xy_h);

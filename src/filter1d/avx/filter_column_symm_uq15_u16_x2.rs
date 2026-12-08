@@ -265,10 +265,10 @@ fn filter_column_avx_symm_u8_i32_impl_x2(
                 );
 
                 let v_source1_0 = _mm_loadu_si64(
-                    brows0.get_unchecked(i).get_unchecked(cx..).as_ptr() as *const _,
+                    brows1.get_unchecked(i).get_unchecked(cx..).as_ptr() as *const _,
                 );
                 let v_source1_1 = _mm_loadu_si64(
-                    brows0.get_unchecked(rollback).get_unchecked(cx..).as_ptr() as *const _,
+                    brows1.get_unchecked(rollback).get_unchecked(cx..).as_ptr() as *const _,
                 );
 
                 k0 = _mm_add_epi32(

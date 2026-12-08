@@ -163,14 +163,17 @@ fn filter_avx_column_complex_u8_i32_impl(
             k3 = _mm256_srai_epi32::<15>(k3);
 
             const M: i32 = shuffle(3, 1, 2, 0);
-            let z0 = _mm256_shuffle_epi8(
+            // `shuf_table` gathers the real parts into the low 8 bytes of each
+            // 128-bit lane, so a second permute moves both lanes' results into
+            // the low 128 bits.
+            let z0 = _mm256_permute4x64_epi64::<M>(_mm256_shuffle_epi8(
                 _mm256_permute4x64_epi64::<M>(_mm256_packus_epi32(k0, k1)),
                 shuf_table,
-            );
-            let z1 = _mm256_shuffle_epi8(
+            ));
+            let z1 = _mm256_permute4x64_epi64::<M>(_mm256_shuffle_epi8(
                 _mm256_permute4x64_epi64::<M>(_mm256_packus_epi32(k2, k3)),
                 shuf_table,
-            );
+            ));
 
             let c0 = _mm256_castsi256_si128(z0);
             let c1 = _mm256_castsi256_si128(z1);
@@ -202,10 +205,10 @@ fn filter_avx_column_complex_u8_i32_impl(
             k1 = _mm256_srai_epi32::<15>(k1);
 
             const M: i32 = shuffle(3, 1, 2, 0);
-            let z0 = _mm256_shuffle_epi8(
+            let z0 = _mm256_permute4x64_epi64::<M>(_mm256_shuffle_epi8(
                 _mm256_permute4x64_epi64::<M>(_mm256_packus_epi32(k0, k1)),
                 shuf_table,
-            );
+            ));
 
             let c0 = _mm256_castsi256_si128(z0);
             let packed = _mm_packus_epi16(c0, c0);
