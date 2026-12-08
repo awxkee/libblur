@@ -27,8 +27,8 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 use crate::filter1d::arena::{Arena, make_arena_columns, make_arena_row};
-use crate::filter1d::filter::create_brows;
-use crate::filter1d::filter_complex::write_vertical_edge_row_complex;
+use crate::filter1d::filter::{EdgeRowWriter, create_brows, vertical_border_pixel};
+use crate::filter1d::filter_complex::write_horizontal_pass_row_complex;
 use crate::filter1d::filter_complex_dispatch_q::ComplexDispatchQ;
 use crate::filter1d::filter_element::KernelShape;
 use crate::filter1d::filter_scan::is_symmetric_1d;
@@ -202,19 +202,19 @@ where
 
     let column_kernel_shape = KernelShape::new(0, column_kernel.len());
 
+    let border_pixel = vertical_border_pixel::<T, Complex<I>, N>(
+        edge_modes.vertical,
+        row_kernel.len(),
+        border_constant,
+        |arena, src, dst, size| row_handler(arena, src, dst, size, &row_kernel),
+    );
+
     let column_arena_k = make_arena_columns::<Complex<I>, N>(
         transient_image.as_slice(),
         image_size,
         column_kernel_shape,
         edge_modes.vertical,
-        (0..N)
-            .map(|x| Complex {
-                re: border_constant[x].cast_(),
-                im: 0f64.cast_(),
-            })
-            .collect::<Vec<Complex<I>>>()
-            .try_into()
-            .unwrap(),
+        border_pixel,
     )?;
 
     let top_pad = column_arena_k.top_pad.as_slice();
@@ -281,7 +281,7 @@ where
     I: Copy + 'static + Default + Send + Sync,
     F: Mul<F> + MulAdd<F, Output = F> + Send + Sync + PartialEq + Default + PrimitiveCast<f64>,
     i32: PrimitiveCast<F> + ToApproxStorageComplex<T>,
-    f64: PrimitiveCast<T> + PrimitiveCast<I>,
+    f64: PrimitiveCast<T>,
 {
     image.check_layout_channels(N)?;
     destination.check_layout_channels(N, Some(image))?;
@@ -350,164 +350,95 @@ where
 
     let dest_stride = destination.row_stride() as usize;
 
-    if thread_count > 1 {
-        destination
-            .data
-            .borrow_mut()
-            .tb_par_chunks_mut(dest_stride * tile_size as usize)
-            .for_each_enumerated(&pool, |cy, dst_rows| {
-                let source_y = cy * tile_size as usize;
-                let mut buffer = vec![Complex::<I>::default(); row_stride * column_kernel.len()];
+    let border_pixel = vertical_border_pixel::<T, Complex<I>, N>(
+        edge_modes.vertical,
+        row_kernel.len(),
+        border_constant,
+        |arena, src, dst, size| row_handler(arena, src, dst, size, &row_kernel),
+    );
 
-                let pad_w = row_kernel.len() / 2;
-                let mut row_buffer = vec![T::default(); image_size.width * N + pad_w * 2 * N];
+    let column_kernel_len = column_kernel.len();
+    let half_kernel = column_kernel_len / 2;
 
-                let column_kernel_len = column_kernel.len();
+    // Filters `rows_count` output rows starting at image row `source_y`.
+    let filter_tile =
+        |source_y: usize, rows_count: usize, dst_rows: &mut [T]| -> Result<(), BlurError> {
+            let mut buffer = vec![Complex::<I>::default(); row_stride * column_kernel_len];
 
-                let mut start_ky = column_kernel_len / 2 + 1;
+            let pad_w = row_kernel.len() / 2;
+            let mut row_buffer = vec![T::default(); image_size.width * N + pad_w * 2 * N];
 
-                start_ky %= column_kernel_len;
-
-                let half_kernel = column_kernel_len / 2;
-
-                // preload the rows above this tile; the first output row
-                // overwrites slot 0, so the preload starts one row higher
-                let first_read_y = source_y as i64 - half_kernel as i64 - 1;
-                for (src_y, dst) in buffer[..(half_kernel + 1) * row_stride]
-                    .chunks_exact_mut(row_stride)
-                    .enumerate()
-                {
-                    write_vertical_edge_row_complex::<T, I, i16, N>(
-                        dst,
-                        &mut row_buffer,
-                        image,
-                        first_read_y + src_y as i64,
-                        edge_modes.vertical,
-                        row_kernel.len(),
-                        edge_modes.horizontal,
-                        border_constant,
-                        row_handler,
-                        &row_kernel,
-                    )
-                    .unwrap();
-                }
-
-                let rows_count = dst_rows.len() / dest_stride;
-
-                for (y, dy) in
-                    (source_y..source_y + rows_count + half_kernel).zip(0..rows_count + half_kernel)
-                {
-                    write_vertical_edge_row_complex::<T, I, i16, N>(
-                        &mut buffer[start_ky * row_stride..(start_ky + 1) * row_stride],
-                        &mut row_buffer,
-                        image,
-                        y as i64,
-                        edge_modes.vertical,
-                        row_kernel.len(),
-                        edge_modes.horizontal,
-                        border_constant,
-                        row_handler,
-                        &row_kernel,
-                    )
-                    .unwrap();
-
-                    if dy >= half_kernel {
-                        let mut brows = vec![buffer.as_slice(); column_kernel_len];
-
-                        for (i, brow) in brows.iter_mut().enumerate() {
-                            let ky = (i + start_ky + 1) % column_kernel_len;
-                            *brow = &buffer[ky * row_stride..(ky + 1) * row_stride];
-                        }
-
-                        let dy = dy - half_kernel;
-
-                        let dst = &mut dst_rows[dy * dest_stride..(dy + 1) * dest_stride];
-
-                        column_handler(
-                            Arena::new(image_size.width, half_kernel, 0, half_kernel, N),
-                            &brows,
-                            dst,
-                            image_size,
-                            &column_kernel,
-                        );
-                    }
-
-                    start_ky += 1;
-                    start_ky %= column_kernel_len;
-                }
-            });
-    } else {
-        let mut buffer = vec![Complex::<I>::default(); row_stride * column_kernel.len()];
-
-        let pad_w = row_kernel.len() / 2;
-        let mut row_buffer = vec![T::default(); image_size.width * N + pad_w * 2 * N];
-
-        let column_kernel_len = column_kernel.len();
-
-        let half_kernel = column_kernel_len / 2;
-
-        // preload the rows above the image
-        for (src_y, dst) in buffer[..(half_kernel + 1) * row_stride]
-            .chunks_exact_mut(row_stride)
-            .enumerate()
-        {
-            write_vertical_edge_row_complex::<T, I, i16, N>(
-                dst,
-                &mut row_buffer,
-                image,
-                src_y as i64 - half_kernel as i64,
+            let mut rows = EdgeRowWriter::<Complex<I>, N>::new(
                 edge_modes.vertical,
-                row_kernel.len(),
-                edge_modes.horizontal,
-                border_constant,
-                row_handler,
-                &row_kernel,
-            )?;
-        }
-
-        let mut start_ky = column_kernel_len / 2 + 1;
-
-        start_ky %= column_kernel_len;
-
-        for y in 1..image_size.height + half_kernel {
-            write_vertical_edge_row_complex::<T, I, i16, N>(
-                &mut buffer[start_ky * row_stride..(start_ky + 1) * row_stride],
-                &mut row_buffer,
-                image,
-                y as i64,
-                edge_modes.vertical,
-                row_kernel.len(),
-                edge_modes.horizontal,
-                border_constant,
-                row_handler,
-                &row_kernel,
-            )?;
-
-            if y >= half_kernel {
-                let mut brows = vec![buffer.as_slice(); column_kernel_len];
-
-                for (i, brow) in brows.iter_mut().enumerate() {
-                    let ky = (i + start_ky + 1) % column_kernel_len;
-                    *brow = &buffer[ky * row_stride..(ky + 1) * row_stride];
-                }
-
-                let dy = y - half_kernel;
-
-                let dst =
-                    &mut destination.data.borrow_mut()[dy * dest_stride..(dy + 1) * dest_stride];
-
-                column_handler(
-                    Arena::new(image_size.width, half_kernel, 0, half_kernel, N),
-                    &brows,
+                image_size.height,
+                border_pixel,
+            );
+            let mut filter_row = |y: usize, dst: &mut [Complex<I>]| {
+                write_horizontal_pass_row_complex::<T, I, i16, N>(
                     dst,
-                    image_size,
-                    &column_kernel,
-                );
+                    &mut row_buffer,
+                    image,
+                    y,
+                    row_kernel.len(),
+                    edge_modes.horizontal,
+                    border_constant,
+                    row_handler,
+                    &row_kernel,
+                )
+            };
+
+            // preload the rows above the first output row; slot 0 is taken by
+            // the row that completes the first window
+            for slot in 1..=half_kernel {
+                let read_y = source_y as i64 + slot as i64 - half_kernel as i64 - 1;
+                rows.write(&mut buffer, row_stride, slot, read_y, &mut filter_row)?;
             }
 
-            start_ky += 1;
-            start_ky %= column_kernel_len;
-        }
+            let mut start_ky = (half_kernel + 1) % column_kernel_len;
+
+            for dy in 0..rows_count + half_kernel {
+                let read_y = (source_y + dy) as i64;
+                rows.write(&mut buffer, row_stride, start_ky, read_y, &mut filter_row)?;
+
+                if dy >= half_kernel {
+                    let mut brows = vec![buffer.as_slice(); column_kernel_len];
+
+                    for (i, brow) in brows.iter_mut().enumerate() {
+                        let ky = (i + start_ky + 1) % column_kernel_len;
+                        *brow = &buffer[ky * row_stride..(ky + 1) * row_stride];
+                    }
+
+                    let dy = dy - half_kernel;
+
+                    let dst =
+                        &mut dst_rows[dy * dest_stride..dy * dest_stride + image_size.width * N];
+
+                    column_handler(
+                        Arena::new(image_size.width, half_kernel, 0, half_kernel, N),
+                        &brows,
+                        dst,
+                        image_size,
+                        &column_kernel,
+                    );
+                }
+
+                start_ky += 1;
+                start_ky %= column_kernel_len;
+            }
+            Ok(())
+        };
+
+    if thread_count > 1 {
+        destination
+            .projected()
+            .tb_par_chunks_mut(dest_stride * tile_size as usize)
+            .for_each_enumerated(&pool, |cy, dst_rows| {
+                // the last row of the image is not padded to the full stride
+                let rows_count = dst_rows.len().div_ceil(dest_stride);
+                filter_tile(cy * tile_size as usize, rows_count, dst_rows).unwrap();
+            });
+    } else {
+        filter_tile(0, image_size.height, destination.projected())?;
     }
 
     Ok(())

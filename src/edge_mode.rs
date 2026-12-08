@@ -93,19 +93,28 @@ impl EdgeMode {
     }
 }
 
+/// Resolves index `i` on an axis of `n` samples with rule `fedcba|abcdefgh|hgfedcb`.
+///
+/// Periodic for any `i`, so it stays valid when the kernel is larger than the image.
 #[inline(always)]
 pub(crate) fn reflect_index(i: isize, n: isize) -> usize {
-    (n - i.rem_euclid(n) - 1) as usize
+    let period = 2 * n;
+    let m = i.rem_euclid(period);
+    (if m >= n { period - m - 1 } else { m }) as usize
 }
 
+/// Resolves index `i` on an axis of `n` samples with rule `gfedcb|abcdefgh|gfedcba`.
+///
+/// Periodic for any `i`, so it stays valid when the kernel is larger than the image.
 #[inline(always)]
 #[allow(dead_code)]
 pub(crate) fn reflect_index_101(i: isize, n: isize) -> usize {
-    let n_r = n - 1;
-    if n_r == 0 {
+    if n <= 1 {
         return 0;
     }
-    (n_r - i.rem_euclid(n_r)) as usize
+    let period = 2 * (n - 1);
+    let m = i.rem_euclid(period);
+    (if m >= n { period - m } else { m }) as usize
 }
 
 #[allow(clippy::int_plus_one)]
