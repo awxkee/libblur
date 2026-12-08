@@ -108,16 +108,12 @@ pub(crate) fn filter_row_complex_f32_f32(
             for i in 1..length {
                 let coeff = vld1_f32(kernel.get_unchecked(i..).as_ptr().cast());
 
-                let values = vld1_u16(
+                let a0 = vld1q_f32(
                     shifted_src
                         .get_unchecked(i * arena.components..)
                         .as_ptr()
                         .cast(),
                 );
-
-                let lo = vmovl_u16(values);
-
-                let a0 = vcvtq_f32_u32(lo);
 
                 r0 = vfmaq_lane_f32::<0>(r0, a0, coeff);
                 i0 = vfmaq_lane_f32::<1>(i0, a0, coeff);
