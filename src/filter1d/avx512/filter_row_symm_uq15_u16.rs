@@ -137,47 +137,33 @@ fn filter_row_avx512_symm_uq15_u16_impl<const N: usize>(
         while cx + 16 <= max_width {
             let shifted_src = local_src.get_unchecked(cx..);
 
-            let sh_mask = _mm512_setr_epi64(0, 2, 4, 6, 1, 3, 5, 7);
-
-            let source =
-                _mm256_loadu_si256(shifted_src.get_unchecked(half_len * N..).as_ptr() as *const _);
-            let mut k0 = _mm512_mullo_epi32(
-                _mm512_permutexvar_epi64(sh_mask, _mm512_castsi256_si512(source)),
-                coeff,
-            );
+            // Widen 16 u16 samples to 16 u32 lanes, in order.
+            let source = _mm512_cvtepu16_epi32(_mm256_loadu_si256(
+                shifted_src.get_unchecked(half_len * N..).as_ptr() as *const _,
+            ));
+            let mut k0 = _mm512_mullo_epi32(source, coeff);
 
             for i in 0..half_len {
                 let rollback = length - i - 1;
                 let coeff = _mm512_set1_epi32(*scanned_kernel.get_unchecked(i) as i32);
-                let v_source0 = _mm512_permutexvar_epi64(
-                    sh_mask,
-                    _mm512_castsi256_si512(_mm256_loadu_si256(
-                        shifted_src.get_unchecked((i * N)..).as_ptr() as *const _,
-                    )),
-                );
-                let v_source1 = _mm512_permutexvar_epi64(
-                    sh_mask,
-                    _mm512_castsi256_si512(_mm256_loadu_si256(
-                        shifted_src.get_unchecked((rollback * N)..).as_ptr() as *const _,
-                    )),
-                );
-
-                let uexp0 = _mm512_unpacklo_epi8(v_source0, _mm512_setzero_si512());
-                let uexp1 = _mm512_unpacklo_epi8(v_source1, _mm512_setzero_si512());
+                let v_source0 = _mm512_cvtepu16_epi32(_mm256_loadu_si256(
+                    shifted_src.get_unchecked((i * N)..).as_ptr() as *const _,
+                ));
+                let v_source1 = _mm512_cvtepu16_epi32(_mm256_loadu_si256(
+                    shifted_src.get_unchecked((rollback * N)..).as_ptr() as *const _,
+                ));
 
                 k0 = _mm512_add_epi32(
                     k0,
-                    _mm512_mullo_epi32(_mm512_add_epi32(uexp0, uexp1), coeff),
+                    _mm512_mullo_epi32(_mm512_add_epi32(v_source0, v_source1), coeff),
                 );
             }
 
             let dst_ptr0 = dst.get_unchecked_mut(cx..).as_mut_ptr();
+            // Narrow the 16 lanes back to u16 in order, saturating.
             _mm256_storeu_si256(
                 dst_ptr0 as *mut _,
-                _mm512_castsi512_si256(_mm512_packus_epi32(
-                    _mm512_srli_epi32::<15>(_mm512_add_epi32(k0, rnd)),
-                    _mm512_setzero_si512(),
-                )),
+                _mm512_cvtusepi32_epi16(_mm512_srli_epi32::<15>(_mm512_add_epi32(k0, rnd))),
             );
             cx += 16;
         }
@@ -187,27 +173,20 @@ fn filter_row_avx512_symm_uq15_u16_impl<const N: usize>(
 
             const M: i32 = v512_shuffle(3, 1, 2, 0);
 
-            let source = _mm256_castsi128_si256(_mm_loadu_si128(
+            let source = _mm256_cvtepu16_epi32(_mm_loadu_si128(
                 shifted_src.get_unchecked(half_len * N..).as_ptr() as *const _,
             ));
-            let mut k0 = _mm256_mullo_epi32(
-                _mm256_unpacklo_epi8(
-                    _mm256_permute4x64_epi64::<M>(source),
-                    _mm256_setzero_si256(),
-                ),
-                _mm512_castsi512_si256(coeff),
-            );
+            let mut k0 = _mm256_mullo_epi32(source, _mm512_castsi512_si256(coeff));
 
             for i in 0..half_len {
                 let rollback = length - i - 1;
                 let coeff = _mm256_set1_epi32(*scanned_kernel.get_unchecked(i) as i32);
-                let v_source0 = _mm256_permute4x64_epi64::<M>(_mm256_castsi128_si256(
-                    _mm_loadu_si128(shifted_src.get_unchecked((i * N)..).as_ptr() as *const _),
+                let v_source0 = _mm256_cvtepu16_epi32(_mm_loadu_si128(
+                    shifted_src.get_unchecked((i * N)..).as_ptr() as *const _,
                 ));
-                let v_source1 =
-                    _mm256_permute4x64_epi64::<M>(_mm256_castsi128_si256(_mm_loadu_si128(
-                        shifted_src.get_unchecked((rollback * N)..).as_ptr() as *const _,
-                    )));
+                let v_source1 = _mm256_cvtepu16_epi32(_mm_loadu_si128(
+                    shifted_src.get_unchecked((rollback * N)..).as_ptr() as *const _,
+                ));
                 k0 = _mm256_add_epi32(
                     k0,
                     _mm256_mullo_epi32(_mm256_add_epi32(v_source0, v_source1), coeff),
@@ -215,12 +194,14 @@ fn filter_row_avx512_symm_uq15_u16_impl<const N: usize>(
             }
 
             let dst_ptr0 = dst.get_unchecked_mut(cx..).as_mut_ptr();
+            // `packus_epi32` packs per 128-bit lane, giving samples 0-3, zeros,
+            // 4-7, zeros. The permute moves 4-7 next to 0-3.
             _mm_storeu_si128(
                 dst_ptr0 as *mut _,
-                _mm256_castsi256_si128(_mm256_packus_epi32(
+                _mm256_castsi256_si128(_mm256_permute4x64_epi64::<M>(_mm256_packus_epi32(
                     _mm256_srli_epi32::<15>(_mm256_add_epi32(k0, _mm512_castsi512_si256(rnd))),
                     _mm256_setzero_si256(),
-                )),
+                ))),
             );
             cx += 8;
         }
