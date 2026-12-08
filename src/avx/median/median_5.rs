@@ -28,11 +28,12 @@
  */
 #![allow(clippy::needless_range_loop)]
 
-use crate::avx::median::median_3::{SimdU8, load8, load16, load32};
+use crate::avx::median::median_3::{AvxU8, SimdU8, load8, load16, load32};
 use crate::{BlurImage, BlurImageMut, ThreadingPolicy};
 use novtb::{ParallelZonedIterator, TbSliceMut};
 use std::arch::x86_64::{
-    _mm_storeu_si64, _mm_storeu_si128, _mm256_castsi256_si128, _mm256_storeu_si256,
+    _mm_storeu_si64, _mm_storeu_si128, _mm256_castsi256_si128, _mm256_setzero_si256,
+    _mm256_storeu_si256,
 };
 
 fn load_scalar_5x5<const CN: usize>(rows: [&[u8]; 5], x: usize, width: usize) -> [u8; CN] {
@@ -107,23 +108,77 @@ fn median_network_5x5<S: SimdU8>(
     p23: S,
     p24: S,
 ) -> S {
-    let mut v = [
+    let p = [
         p00, p01, p02, p03, p04, p05, p06, p07, p08, p09, p10, p11, p12, p13, p14, p15, p16, p17,
         p18, p19, p20, p21, p22, p23, p24,
     ];
+    let mut v = p;
+    for c in 0..5 {
+        let column = sort_column_5(core::array::from_fn(|r| p[5 * c + r]));
+        v[5 * c..5 * c + 5].copy_from_slice(&column);
+    }
+    median_of_sorted_columns_5x5(v)
+}
 
-    for i in 1..25 {
-        let mut j = i;
-        while j > 0 {
-            let lo = S::min(v[j - 1], v[j]);
-            let hi = S::max(v[j - 1], v[j]);
-            v[j - 1] = lo;
-            v[j] = hi;
-            j -= 1;
+/// Sorts one window column ascending.
+#[inline(always)]
+fn sort_column_5<S: SimdU8>(mut v: [S; 5]) -> [S; 5] {
+    crate::median_select::median_sort_5!(S, v);
+    v
+}
+
+/// `v[5 * c + r]` is the `r`-th smallest value of window column `c`.
+#[inline(always)]
+fn median_of_sorted_columns_5x5<S: SimdU8>(mut v: [S; 25]) -> S {
+    crate::median_select::median_select_25_sorted_columns!(S, v)
+}
+
+thread_local! {
+    /// 5 planes of one row width: plane `r` holds, per byte column, the `r`-th smallest of the
+    /// 5 source rows. Sorting vertically once lets every window reuse its 5 columns.
+    static SORTED_COLUMNS: core::cell::RefCell<Vec<u8>> =
+        const { core::cell::RefCell::new(Vec::new()) };
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+fn sort_columns_block_5x5(sorted: &mut [u8], rows: [&[u8]; 5], width: usize, x: usize) {
+    let mut column = [AvxU8(_mm256_setzero_si256()); 5];
+    for r in 0..5 {
+        column[r] = load32(rows[r], x);
+    }
+    let column = sort_column_5(column);
+    for r in 0..5 {
+        unsafe {
+            _mm256_storeu_si256(
+                sorted[r * width + x..][..32].as_mut_ptr().cast(),
+                column[r].0,
+            );
         }
     }
+}
 
-    v[12]
+/// Fills the first `width` bytes of each of the 5 planes in `sorted`.
+#[target_feature(enable = "avx2")]
+fn sort_columns_5x5(sorted: &mut [u8], rows: [&[u8]; 5], width: usize) {
+    let mut x = 0usize;
+    while x + 32 <= width {
+        sort_columns_block_5x5(sorted, rows, width, x);
+        x += 32;
+    }
+    if x < width {
+        if width >= 32 {
+            sort_columns_block_5x5(sorted, rows, width, width - 32);
+        } else {
+            for x in 0..width {
+                let mut column: [u8; 5] = core::array::from_fn(|r| rows[r][x]);
+                column.sort_unstable();
+                for (r, &v) in column.iter().enumerate() {
+                    sorted[r * width + x] = v;
+                }
+            }
+        }
+    }
 }
 
 pub(crate) fn avx_median_blur_5x5(
@@ -166,35 +221,32 @@ fn median_blur_5x5_impl(dst: &mut [u8], rows: [&[u8]; 5], width: usize, channels
 
     let mut x = 2 * channels;
 
+    // Only the SIMD loops read the planes; the scalar borders keep using `rows`.
+    let mut sorted = SORTED_COLUMNS.take();
+    if x + 2 * channels + 8 <= width {
+        if sorted.len() < 5 * width {
+            sorted.resize(5 * width, 0);
+        }
+        sort_columns_5x5(&mut sorted, rows, width);
+    }
+    let planes: [&[u8]; 5] = core::array::from_fn(|r| {
+        if sorted.len() >= 5 * width {
+            &sorted[r * width..(r + 1) * width]
+        } else {
+            &sorted[..0]
+        }
+    });
+
     // SIMD 16-wide loop — safe as long as x + 2*channels + 16 <= width
     while x + 2 * channels + 32 <= width {
-        let med = median_network_5x5(
-            load32(rows[0], x - 2 * channels),
-            load32(rows[0], x - channels),
-            load32(rows[0], x),
-            load32(rows[0], x + channels),
-            load32(rows[0], x + 2 * channels),
-            load32(rows[1], x - 2 * channels),
-            load32(rows[1], x - channels),
-            load32(rows[1], x),
-            load32(rows[1], x + channels),
-            load32(rows[1], x + 2 * channels),
-            load32(rows[2], x - 2 * channels),
-            load32(rows[2], x - channels),
-            load32(rows[2], x),
-            load32(rows[2], x + channels),
-            load32(rows[2], x + 2 * channels),
-            load32(rows[3], x - 2 * channels),
-            load32(rows[3], x - channels),
-            load32(rows[3], x),
-            load32(rows[3], x + channels),
-            load32(rows[3], x + 2 * channels),
-            load32(rows[4], x - 2 * channels),
-            load32(rows[4], x - channels),
-            load32(rows[4], x),
-            load32(rows[4], x + channels),
-            load32(rows[4], x + 2 * channels),
-        );
+        let mut v = [AvxU8(_mm256_setzero_si256()); 25];
+        for c in 0..5 {
+            let col = x + c * channels - 2 * channels;
+            for r in 0..5 {
+                v[5 * c + r] = load32(planes[r], col);
+            }
+        }
+        let med = median_of_sorted_columns_5x5(v);
         unsafe {
             _mm256_storeu_si256(dst.get_unchecked_mut(x..).as_mut_ptr().cast(), med.0);
         }
@@ -203,33 +255,14 @@ fn median_blur_5x5_impl(dst: &mut [u8], rows: [&[u8]; 5], width: usize, channels
 
     // SIMD 16-wide loop — safe as long as x + 2*channels + 16 <= width
     while x + 2 * channels + 16 <= width {
-        let med = median_network_5x5(
-            load16(rows[0], x - 2 * channels),
-            load16(rows[0], x - channels),
-            load16(rows[0], x),
-            load16(rows[0], x + channels),
-            load16(rows[0], x + 2 * channels),
-            load16(rows[1], x - 2 * channels),
-            load16(rows[1], x - channels),
-            load16(rows[1], x),
-            load16(rows[1], x + channels),
-            load16(rows[1], x + 2 * channels),
-            load16(rows[2], x - 2 * channels),
-            load16(rows[2], x - channels),
-            load16(rows[2], x),
-            load16(rows[2], x + channels),
-            load16(rows[2], x + 2 * channels),
-            load16(rows[3], x - 2 * channels),
-            load16(rows[3], x - channels),
-            load16(rows[3], x),
-            load16(rows[3], x + channels),
-            load16(rows[3], x + 2 * channels),
-            load16(rows[4], x - 2 * channels),
-            load16(rows[4], x - channels),
-            load16(rows[4], x),
-            load16(rows[4], x + channels),
-            load16(rows[4], x + 2 * channels),
-        );
+        let mut v = [AvxU8(_mm256_setzero_si256()); 25];
+        for c in 0..5 {
+            let col = x + c * channels - 2 * channels;
+            for r in 0..5 {
+                v[5 * c + r] = load16(planes[r], col);
+            }
+        }
+        let med = median_of_sorted_columns_5x5(v);
         unsafe {
             _mm_storeu_si128(
                 dst.get_unchecked_mut(x..).as_mut_ptr().cast(),
@@ -241,33 +274,14 @@ fn median_blur_5x5_impl(dst: &mut [u8], rows: [&[u8]; 5], width: usize, channels
 
     // SIMD 8-wide loop
     while x + 2 * channels + 8 <= width {
-        let med = median_network_5x5(
-            load8(rows[0], x - 2 * channels),
-            load8(rows[0], x - channels),
-            load8(rows[0], x),
-            load8(rows[0], x + channels),
-            load8(rows[0], x + 2 * channels),
-            load8(rows[1], x - 2 * channels),
-            load8(rows[1], x - channels),
-            load8(rows[1], x),
-            load8(rows[1], x + channels),
-            load8(rows[1], x + 2 * channels),
-            load8(rows[2], x - 2 * channels),
-            load8(rows[2], x - channels),
-            load8(rows[2], x),
-            load8(rows[2], x + channels),
-            load8(rows[2], x + 2 * channels),
-            load8(rows[3], x - 2 * channels),
-            load8(rows[3], x - channels),
-            load8(rows[3], x),
-            load8(rows[3], x + channels),
-            load8(rows[3], x + 2 * channels),
-            load8(rows[4], x - 2 * channels),
-            load8(rows[4], x - channels),
-            load8(rows[4], x),
-            load8(rows[4], x + channels),
-            load8(rows[4], x + 2 * channels),
-        );
+        let mut v = [AvxU8(_mm256_setzero_si256()); 25];
+        for c in 0..5 {
+            let col = x + c * channels - 2 * channels;
+            for r in 0..5 {
+                v[5 * c + r] = load8(planes[r], col);
+            }
+        }
+        let med = median_of_sorted_columns_5x5(v);
         unsafe {
             _mm_storeu_si64(
                 dst.get_unchecked_mut(x..).as_mut_ptr().cast(),
@@ -276,6 +290,8 @@ fn median_blur_5x5_impl(dst: &mut [u8], rows: [&[u8]; 5], width: usize, channels
         }
         x += 8;
     }
+
+    SORTED_COLUMNS.set(sorted);
 
     // Scalar tail (interior pixels that didn't fit in SIMD)
     // SIMD loops advance in bytes, so `x` may now point into the middle of a pixel.

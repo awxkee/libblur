@@ -6,3 +6,4 @@
 blurred.png
 Cargo.lock
 .cargo
+src/pkg

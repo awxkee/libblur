@@ -98,6 +98,11 @@ mod img_size;
 mod laplacian;
 mod lens;
 mod median_blur;
+#[cfg(any(
+    all(target_arch = "aarch64", feature = "neon"),
+    all(target_arch = "x86_64", feature = "avx")
+))]
+mod median_select;
 mod mlaf;
 mod motion_blur;
 #[cfg(all(target_arch = "aarch64", feature = "neon"))]
