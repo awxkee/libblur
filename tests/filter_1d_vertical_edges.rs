@@ -28,7 +28,7 @@
 //! Vertical edge handling of [`filter_1d_exact`] and [`filter_1d_approx`].
 //!
 //! Kernels of at most 61 taps run through the sliding-buffer implementation,
-//! longer kernels through the padded-arena implementation. Both have to honour
+//! longer kernels through the padded-arena implementation. Both have to honor
 //! `EdgeMode2D::vertical` in the same way, so every case here is checked against
 //! an independent scalar reference derived from the documented edge rules. The
 //! fixed-point path is checked against the exact path and against hand-computed
@@ -37,7 +37,7 @@
 use libblur::{
     BlurImage, BlurImageMut, ConvolutionMode, EdgeMode, EdgeMode2D, FastBlurChannels,
     GaussianBlurParams, Scalar, ThreadingPolicy, filter_1d_approx, filter_1d_exact,
-    gaussian_blur_u16, gaussian_kernel_1d,
+    gaussian_blur_u16, gaussian_kernel_1d, sobel,
 };
 use std::num::NonZeroUsize;
 
@@ -88,7 +88,8 @@ fn edge_index(i: i64, n: i64, mode: EdgeMode) -> Option<usize> {
 /// The horizontal pass is applied to the image rows with `horizontal` edge
 /// rules. Out-of-image rows in the vertical pass are either a row of the
 /// horizontally filtered image chosen by the vertical edge rule, or, for
-/// `EdgeMode::Constant`, the border constant itself.
+/// `EdgeMode::Constant`, a horizontally filtered row of the border constant,
+/// which is the constant scaled by the sum of the row kernel.
 #[allow(clippy::too_many_arguments)]
 fn reference(
     src: &[f32],
@@ -103,6 +104,7 @@ fn reference(
 ) -> Vec<f32> {
     let row_half = row_kernel.len() / 2;
     let column_half = column_kernel.len() / 2;
+    let row_gain: f32 = row_kernel.iter().sum();
 
     let mut horiz = vec![0f32; src.len()];
     for y in 0..height {
@@ -131,7 +133,7 @@ fn reference(
                     let sy = y as i64 + k as i64 - column_half as i64;
                     let sample = match edge_index(sy, height as i64, vertical) {
                         Some(iy) => horiz[(iy * width + x) * channels + c],
-                        None => border[c] as f32,
+                        None => border[c] as f32 * row_gain,
                     };
                     acc += weight * sample;
                 }
@@ -214,6 +216,7 @@ fn assert_close(got: &[f32], want: &[f32], what: &str) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check<const N: usize>(
     width: usize,
     height: usize,
@@ -654,7 +657,7 @@ fn check_approx_vs_exact<const N: usize>(
     for (i, (&a, &e)) in approx.iter().zip(exact.iter()).enumerate() {
         let delta = (a as i32 - e as i32).abs();
         assert!(
-            delta <= 64,
+            delta <= 8,
             "{what}: sample {i} fixed point {a}, exact {e} (delta {delta})"
         );
     }
@@ -705,6 +708,268 @@ fn approx_vertical_edge_modes_match_exact() {
                     threading,
                     &what,
                 );
+            }
+        }
+    }
+}
+
+// ── constant border and the row kernel gain ──────────────────────────────────
+
+const THREADINGS: [(&str, ThreadingPolicy); 2] = [
+    ("single", ThreadingPolicy::Single),
+    (
+        "threaded",
+        ThreadingPolicy::Fixed(NonZeroUsize::new(2).unwrap()),
+    ),
+];
+
+/// Rows outside the image under a vertical `Constant` are rows of the border
+/// constant, and the row kernel filters them like any other row. A derivative
+/// kernel turns them into zero, whatever the constant is.
+///
+/// 4x5 of 0.5 with border 0.3: the horizontal pass gives `[0.2, 0, 0, -0.2]`
+/// in every image row and zero in the border rows, so row 0 keeps the weights
+/// 0.5 and 0.25 of `[0.25, 0.5, 0.25]`.
+#[test]
+fn vertical_constant_border_row_goes_through_the_row_kernel() {
+    let width = 4usize;
+    let height = 5usize;
+    let src = vec![0.5f32; width * height];
+    let row_kernel = [-1.0f32, 0.0, 1.0];
+    let modes = EdgeMode2D::new(EdgeMode::Constant);
+    let border = Scalar::dup(0.3);
+
+    let edge_row = [0.15f32, 0.0, 0.0, -0.15];
+    let inner_row = [0.2f32, 0.0, 0.0, -0.2];
+
+    // The same three taps, centred in a kernel long enough for the padded
+    // arena implementation.
+    let mut long_column = vec![0f32; 63];
+    long_column[30..33].copy_from_slice(&[0.25, 0.5, 0.25]);
+
+    for column_kernel in [vec![0.25f32, 0.5, 0.25], long_column] {
+        for (label, threading) in THREADINGS {
+            let got = run::<1>(
+                width,
+                height,
+                &src,
+                &row_kernel,
+                &column_kernel,
+                modes,
+                border,
+                threading,
+            );
+            for y in 0..height {
+                let want = if y == 0 || y == height - 1 {
+                    &edge_row
+                } else {
+                    &inner_row
+                };
+                for (x, &expected) in want.iter().enumerate() {
+                    let actual = got[y * width + x];
+                    assert!(
+                        (actual - expected).abs() <= 1e-5,
+                        "{label}, {} taps: sample ({x}, {y}) is {actual}, expected {expected}",
+                        column_kernel.len()
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Row kernels with a gain other than one against the scalar reference, on
+/// both sides of the sliding-buffer cutoff.
+#[test]
+fn vertical_constant_applies_row_kernel_gain() {
+    let width = 5usize;
+    let height = 6usize;
+    let border = Scalar::new(0.3, 0.6, 0.9, 0.0);
+    let row_kernels: [(&str, &[f32]); 3] = [
+        ("derivative", &[-1.0, 0.0, 1.0]),
+        ("gain 4", &[1.0, 2.0, 1.0]),
+        ("asymmetric gain 3", &[0.5, 1.5, -0.25, 0.25, 1.0]),
+    ];
+
+    for (name, row_kernel) in row_kernels {
+        for &taps in &[3usize, 9, 61, 63] {
+            let column_kernel = asymmetric_kernel(taps);
+            for horizontal in [EdgeMode::Clamp, EdgeMode::Constant] {
+                for (label, threading) in THREADINGS {
+                    let what = format!("{name}, {horizontal:?} rows, {taps} taps, {label}");
+                    check::<3>(
+                        width,
+                        height,
+                        row_kernel,
+                        &column_kernel,
+                        EdgeMode2D::anisotropy(horizontal, EdgeMode::Constant),
+                        border,
+                        threading,
+                        &what,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Sobel of a flat image is zero, and a constant border must not change that,
+/// for every channel layout.
+#[test]
+fn sobel_constant_border_on_flat_image_is_zero() {
+    let width = 6usize;
+    let height = 6usize;
+
+    for channels in [
+        FastBlurChannels::Plane,
+        FastBlurChannels::Channels3,
+        FastBlurChannels::Channels4,
+    ] {
+        let src = vec![100u8; width * height * channels.channels()];
+        let image = BlurImage::borrow(&src, width as u32, height as u32, channels);
+
+        for (label, threading) in THREADINGS {
+            let mut dst = vec![255u8; src.len()];
+            {
+                let mut dst_mut =
+                    BlurImageMut::borrow(&mut dst, width as u32, height as u32, channels);
+                sobel(
+                    &image,
+                    &mut dst_mut,
+                    EdgeMode2D::anisotropy(EdgeMode::Clamp, EdgeMode::Constant),
+                    Scalar::dup(50.0),
+                    threading,
+                )
+                .unwrap();
+            }
+            assert!(
+                dst.iter().all(|&v| v == 0),
+                "{} channels, {label}: expected all zeros, got {dst:?}",
+                channels.channels()
+            );
+        }
+    }
+}
+
+// ── kernel and image shapes at the limits ────────────────────────────────────
+
+/// A one-tap column kernel leaves only the horizontal pass, and every output
+/// row has to be written, the first one included.
+#[test]
+fn single_tap_column_kernel_writes_every_row() {
+    let width = 7usize;
+    let height = 5usize;
+    let row_kernel = asymmetric_kernel(5);
+    let column_kernel = [1.0f32];
+    let modes = EdgeMode2D::new(EdgeMode::Clamp);
+
+    for (label, threading) in THREADINGS {
+        let what = format!("exact, {label}");
+        check::<3>(
+            width,
+            height,
+            &row_kernel,
+            &column_kernel,
+            modes,
+            Scalar::default(),
+            threading,
+            &what,
+        );
+        let what = format!("fixed point, {label}");
+        check_approx_vs_exact::<3>(
+            width,
+            height,
+            &row_kernel,
+            &column_kernel,
+            modes,
+            threading,
+            &what,
+        );
+    }
+}
+
+/// `Reflect`, `Reflect101` and `Wrap` stay periodic when the kernel reaches
+/// further than one image size past the edge, on either axis.
+#[test]
+fn edge_modes_are_periodic_on_images_smaller_than_the_kernel() {
+    for mode in [
+        EdgeMode::Clamp,
+        EdgeMode::Wrap,
+        EdgeMode::Reflect,
+        EdgeMode::Reflect101,
+    ] {
+        for &(width, height) in &[(1usize, 1usize), (2, 2), (3, 3), (5, 2), (2, 5)] {
+            for &taps in &[9usize, 21, 63] {
+                let kernel = asymmetric_kernel(taps);
+                for (label, threading) in THREADINGS {
+                    let what = format!("{mode:?}, {width}x{height}, {taps} taps, {label}");
+                    check::<1>(
+                        width,
+                        height,
+                        &kernel,
+                        &kernel,
+                        EdgeMode2D::new(mode),
+                        Scalar::default(),
+                        threading,
+                        &what,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A destination whose rows are padded to a wider stride ends right after the
+/// last pixel of the last row. That row has to be written by the threaded
+/// path as well.
+#[test]
+fn padded_destination_stride_writes_last_row() {
+    let width = 5usize;
+    let height = 9usize;
+    let row_kernel = asymmetric_kernel(3);
+    let modes = EdgeMode2D::new(EdgeMode::Clamp);
+    let src = test_image(width, height, 1);
+    let stride = width + 3;
+    let image = BlurImage::borrow(&src, width as u32, height as u32, FastBlurChannels::Plane);
+
+    for &taps in &[1usize, 5, 63] {
+        let column_kernel = asymmetric_kernel(taps);
+        let want = reference(
+            &src,
+            width,
+            height,
+            1,
+            &row_kernel,
+            &column_kernel,
+            modes.horizontal,
+            modes.vertical,
+            &[0.0; 4],
+        );
+        for (label, threading) in THREADINGS {
+            let mut dst = vec![-1f32; stride * (height - 1) + width];
+            {
+                let mut dst_mut = BlurImageMut::borrow(
+                    &mut dst,
+                    width as u32,
+                    height as u32,
+                    FastBlurChannels::Plane,
+                );
+                dst_mut.stride = stride as u32;
+                filter_1d_exact::<f32, f32, 1>(
+                    &image,
+                    &mut dst_mut,
+                    &row_kernel,
+                    &column_kernel,
+                    modes,
+                    Scalar::default(),
+                    threading,
+                )
+                .unwrap();
+            }
+            for y in 0..height {
+                let got = &dst[y * stride..y * stride + width];
+                let what = format!("{taps} taps, {label}, row {y}");
+                assert_close(got, &want[y * width..(y + 1) * width], &what);
             }
         }
     }

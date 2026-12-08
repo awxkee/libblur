@@ -27,9 +27,9 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 #![forbid(unsafe_code)]
-use crate::edge_mode::{BorderHandle, clamp_edge};
+use crate::edge_mode::BorderHandle;
 use crate::filter1d::arena::{Arena, make_arena_columns, write_arena_row};
-use crate::filter1d::filter::{create_brows, write_constant_row};
+use crate::filter1d::filter::{EdgeRowWriter, create_brows, vertical_border_pixel};
 use crate::filter1d::filter_1d_column_handler_approx::BuildColumnHandlerApprox;
 use crate::filter1d::filter_1d_row_handler_approx::{
     Filter1DRowHandlerApprox, ResolveRowHandlerApprox,
@@ -217,16 +217,18 @@ where
     let transient_image_slice = transient_image.as_slice();
 
     let column_kernel_shape = KernelShape::new(0, scanned_column_kernel_slice.len());
+    let border_pixel = vertical_border_pixel::<T, T, N>(
+        edge_modes.vertical,
+        row_kernel.len(),
+        border_constant,
+        |arena, src, dst, size| row_handler.single_row(arena, src, dst, size),
+    );
     let column_arena_k = make_arena_columns::<T, N>(
         transient_image.as_slice(),
         image_size,
         column_kernel_shape,
         edge_modes.vertical,
-        (0..N)
-            .map(|x| border_constant[x].cast_())
-            .collect::<Vec<T>>()
-            .try_into()
-            .unwrap(),
+        border_pixel,
     )?;
 
     let top_pad = column_arena_k.top_pad.as_slice();
@@ -381,18 +383,14 @@ where
     Ok(())
 }
 
-/// Writes the horizontally filtered row that a vertical tap reads at
-/// `read_y` for the approximate path.
-///
-/// `EdgeMode::Constant` has no row to resolve: the row is the border
-/// constant, which is how the padded-arena path fills its pad rows as well.
+/// Applies the horizontal kernel to `image` row `source_y` into `dst` for the
+/// approximate path.
 #[allow(clippy::too_many_arguments)]
-fn write_vertical_edge_row_approx<T, const N: usize>(
+fn write_horizontal_pass_row_approx<T, const N: usize>(
     dst: &mut [T],
     row_buffer: &mut CowScratch<T, 4096>,
     image: &BlurImage<T>,
-    read_y: i64,
-    vertical_mode: EdgeMode,
+    source_y: usize,
     horizontal_mode: EdgeMode,
     row_kernel_len: usize,
     border_constant: Scalar,
@@ -404,17 +402,6 @@ where
     f64: PrimitiveCast<T>,
 {
     let image_size = image.size();
-    let height = image_size.height as i64;
-    let in_bounds = read_y >= 0 && read_y < height;
-    if !in_bounds && vertical_mode == EdgeMode::Constant {
-        write_constant_row::<T, N>(dst, border_constant);
-        return Ok(());
-    }
-    let source_y = if in_bounds {
-        read_y as usize
-    } else {
-        clamp_edge!(vertical_mode, read_y, 0i64, height)
-    };
     if let Some(handler) = b_inter_handler {
         let src_row_stride = image.row_stride() as usize;
         handler.handle_row(
@@ -542,161 +529,60 @@ where
 
     let dest_stride = destination.row_stride() as usize;
 
-    if thread_count > 1 {
-        destination
-            .projected()
-            .tb_par_chunks_mut(dest_stride * tile_size as usize)
-            .for_each_enumerated_with_context(
-                &pool,
-                || RowContextSmall {
-                    scratch: ScratchBuffer::<T, 4096>::new(row_stride * scaled_column_kernel.len()),
-                    row_buffer: CowScratch::new(),
-                },
-                |cy, ctx, dst_rows| {
-                    let source_y = cy * tile_size as usize;
-                    let buffer = ctx.scratch.as_mut_slice();
+    let b_inter_handler =
+        if row_kernel.len() < B_INTER_CUTOFF && edge_modes.horizontal != EdgeMode::Constant {
+            row_handler_binter.as_deref()
+        } else {
+            None
+        };
 
-                    let row_buffer = &mut ctx.row_buffer;
+    let border_pixel = vertical_border_pixel::<T, T, N>(
+        edge_modes.vertical,
+        row_kernel.len(),
+        border_constant,
+        |arena, src, dst, size| row_handler.single_row(arena, src, dst, size),
+    );
 
-                    let column_kernel_len = scaled_column_kernel.len();
-                    let half_kernel = column_kernel_len / 2;
+    let column_kernel_len = scaled_column_kernel.len();
+    let half_kernel = column_kernel_len / 2;
 
-                    let b_inter_handler = if row_kernel.len() < B_INTER_CUTOFF
-                        && edge_modes.horizontal != EdgeMode::Constant
-                    {
-                        row_handler_binter.as_deref()
-                    } else {
-                        None
-                    };
-
-                    // preload the rows above this tile; the first output row
-                    // overwrites slot 0, so the preload starts one row higher
-                    let first_read_y = source_y as i64 - half_kernel as i64 - 1;
-                    for (src_y, dst) in buffer[..(half_kernel + 1) * row_stride]
-                        .chunks_exact_mut(row_stride)
-                        .enumerate()
-                    {
-                        write_vertical_edge_row_approx::<T, N>(
-                            dst,
-                            row_buffer,
-                            image,
-                            first_read_y + src_y as i64,
-                            edge_modes.vertical,
-                            edge_modes.horizontal,
-                            row_kernel.len(),
-                            border_constant,
-                            b_inter_handler,
-                            row_handler.as_ref(),
-                        )
-                        .unwrap();
-                    }
-
-                    let mut start_ky = column_kernel_len / 2 + 1;
-
-                    start_ky %= column_kernel_len;
-
-                    let rows_count = dst_rows.len() / dest_stride;
-
-                    for (y, dy) in (source_y..source_y + rows_count + half_kernel)
-                        .zip(0..rows_count + half_kernel)
-                    {
-                        write_vertical_edge_row_approx::<T, N>(
-                            &mut buffer[start_ky * row_stride..(start_ky + 1) * row_stride],
-                            row_buffer,
-                            image,
-                            y as i64,
-                            edge_modes.vertical,
-                            edge_modes.horizontal,
-                            row_kernel.len(),
-                            border_constant,
-                            b_inter_handler,
-                            row_handler.as_ref(),
-                        )
-                        .unwrap();
-
-                        if dy >= half_kernel {
-                            let mut brows_stack =
-                                ScratchBuffer::<&[T], MAX_STACK_KERNEL>::new(column_kernel_len);
-                            let brows_storage = brows_stack.as_mut_slice();
-                            for (i, brow) in brows_storage.iter_mut().enumerate() {
-                                let ky = (i + start_ky + 1) % column_kernel_len;
-                                *brow = &buffer[ky * row_stride..(ky + 1) * row_stride];
-                            }
-
-                            let dy = dy - half_kernel;
-
-                            let dst = &mut dst_rows
-                                [dy * dest_stride..dy * dest_stride + image_size.width * N];
-
-                            column_handler.single_row(
-                                Arena::new(image_size.width, half_kernel, 0, half_kernel, N),
-                                brows_storage,
-                                dst,
-                                image_size,
-                            );
-                        }
-
-                        start_ky += 1;
-                        start_ky %= column_kernel_len;
-                    }
-                },
-            );
-    } else {
-        let mut scratch_buffer =
-            ScratchBuffer::<T, 4096>::new(row_stride * scaled_column_kernel.len());
-        let buffer = scratch_buffer.as_mut_slice();
-
-        let mut row_buffer: CowScratch<T, 4096> = CowScratch::new();
-
-        let b_inter_handler =
-            if row_kernel.len() < B_INTER_CUTOFF && edge_modes.horizontal != EdgeMode::Constant {
-                row_handler_binter.as_deref()
-            } else {
-                None
-            };
-
-        let column_kernel_len = scaled_column_kernel.len();
-
-        let half_kernel = column_kernel_len / 2;
-
-        // preload the rows above the image
-        for (src_y, dst) in buffer[..(half_kernel + 1) * row_stride]
-            .chunks_exact_mut(row_stride)
-            .enumerate()
-        {
-            write_vertical_edge_row_approx::<T, N>(
+    // Filters `rows_count` output rows starting at image row `source_y`.
+    let filter_tile = |source_y: usize,
+                       rows_count: usize,
+                       dst_rows: &mut [T],
+                       buffer: &mut [T],
+                       row_buffer: &mut CowScratch<T, 4096>|
+     -> Result<(), BlurError> {
+        let mut rows =
+            EdgeRowWriter::<T, N>::new(edge_modes.vertical, image_size.height, border_pixel);
+        let mut filter_row = |y: usize, dst: &mut [T]| {
+            write_horizontal_pass_row_approx::<T, N>(
                 dst,
-                &mut row_buffer,
+                row_buffer,
                 image,
-                src_y as i64 - half_kernel as i64,
-                edge_modes.vertical,
+                y,
                 edge_modes.horizontal,
                 row_kernel.len(),
                 border_constant,
                 b_inter_handler,
                 row_handler.as_ref(),
-            )?;
+            )
+        };
+
+        // preload the rows above the first output row; slot 0 is taken by
+        // the row that completes the first window
+        for slot in 1..=half_kernel {
+            let read_y = source_y as i64 + slot as i64 - half_kernel as i64 - 1;
+            rows.write(buffer, row_stride, slot, read_y, &mut filter_row)?;
         }
 
-        let mut start_ky = column_kernel_len / 2 + 1;
+        let mut start_ky = (half_kernel + 1) % column_kernel_len;
 
-        start_ky %= column_kernel_len;
+        for dy in 0..rows_count + half_kernel {
+            let read_y = (source_y + dy) as i64;
+            rows.write(buffer, row_stride, start_ky, read_y, &mut filter_row)?;
 
-        for y in 1..image_size.height + half_kernel {
-            write_vertical_edge_row_approx::<T, N>(
-                &mut buffer[start_ky * row_stride..(start_ky + 1) * row_stride],
-                &mut row_buffer,
-                image,
-                y as i64,
-                edge_modes.vertical,
-                edge_modes.horizontal,
-                row_kernel.len(),
-                border_constant,
-                b_inter_handler,
-                row_handler.as_ref(),
-            )?;
-
-            if y >= half_kernel {
+            if dy >= half_kernel {
                 let mut brows_stack =
                     ScratchBuffer::<&[T], MAX_STACK_KERNEL>::new(column_kernel_len);
                 let brows_storage = brows_stack.as_mut_slice();
@@ -705,10 +591,9 @@ where
                     *brow = &buffer[ky * row_stride..(ky + 1) * row_stride];
                 }
 
-                let dy = y - half_kernel;
+                let dy = dy - half_kernel;
 
-                let dst = &mut destination.data.borrow_mut()
-                    [dy * dest_stride..dy * dest_stride + image_size.width * N];
+                let dst = &mut dst_rows[dy * dest_stride..dy * dest_stride + image_size.width * N];
 
                 column_handler.single_row(
                     Arena::new(image_size.width, half_kernel, 0, half_kernel, N),
@@ -721,6 +606,42 @@ where
             start_ky += 1;
             start_ky %= column_kernel_len;
         }
+        Ok(())
+    };
+
+    if thread_count > 1 {
+        destination
+            .projected()
+            .tb_par_chunks_mut(dest_stride * tile_size as usize)
+            .for_each_enumerated_with_context(
+                &pool,
+                || RowContextSmall {
+                    scratch: ScratchBuffer::<T, 4096>::new(row_stride * column_kernel_len),
+                    row_buffer: CowScratch::new(),
+                },
+                |cy, ctx, dst_rows| {
+                    // the last row of the image is not padded to the full stride
+                    let rows_count = dst_rows.len().div_ceil(dest_stride);
+                    filter_tile(
+                        cy * tile_size as usize,
+                        rows_count,
+                        dst_rows,
+                        ctx.scratch.as_mut_slice(),
+                        &mut ctx.row_buffer,
+                    )
+                    .unwrap();
+                },
+            );
+    } else {
+        let mut scratch_buffer = ScratchBuffer::<T, 4096>::new(row_stride * column_kernel_len);
+        let mut row_buffer: CowScratch<T, 4096> = CowScratch::new();
+        filter_tile(
+            0,
+            image_size.height,
+            destination.projected(),
+            scratch_buffer.as_mut_slice(),
+            &mut row_buffer,
+        )?;
     }
 
     Ok(())

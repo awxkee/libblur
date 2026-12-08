@@ -26,9 +26,8 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
-use crate::edge_mode::clamp_edge;
 use crate::filter1d::arena::{Arena, make_arena_columns, make_arena_row, write_arena_row};
-use crate::filter1d::filter::create_brows;
+use crate::filter1d::filter::{EdgeRowWriter, create_brows, vertical_border_pixel};
 use crate::filter1d::filter_complex_dispatch::ComplexDispatch;
 use crate::filter1d::filter_element::KernelShape;
 use crate::filter1d::filter_scan::is_symmetric_1d;
@@ -162,19 +161,19 @@ where
 
     let column_kernel_shape = KernelShape::new(0, column_kernel.len());
 
+    let border_pixel = vertical_border_pixel::<T, Complex<F>, N>(
+        edge_modes.vertical,
+        row_kernel.len(),
+        border_constant,
+        |arena, src, dst, size| row_handler(arena, src, dst, size, row_kernel),
+    );
+
     let column_arena_k = make_arena_columns::<Complex<F>, N>(
         transient_image.as_slice(),
         image_size,
         column_kernel_shape,
         edge_modes.vertical,
-        (0..N)
-            .map(|x| Complex {
-                re: border_constant[x].cast_(),
-                im: 0f64.cast_(),
-            })
-            .collect::<Vec<Complex<F>>>()
-            .try_into()
-            .unwrap(),
+        border_pixel,
     )?;
 
     let top_pad = column_arena_k.top_pad.as_slice();
@@ -220,34 +219,13 @@ where
     Ok(())
 }
 
-/// Fills `row` with the per-channel border constant as real values.
-#[inline]
-pub(crate) fn write_constant_complex_row<C, const N: usize>(
-    row: &mut [Complex<C>],
-    border_constant: Scalar,
-) where
-    C: Copy + 'static,
-    f64: PrimitiveCast<C>,
-{
-    let constant: [Complex<C>; N] =
-        std::array::from_fn(|i| Complex::new(border_constant[i].cast_(), 0f64.cast_()));
-    for pixel in row.as_chunks_mut::<N>().0.iter_mut() {
-        pixel.copy_from_slice(&constant);
-    }
-}
-
-/// Writes the horizontally filtered row that a vertical tap reads at
-/// `read_y`, honouring the vertical edge mode.
-///
-/// `EdgeMode::Constant` has no row to resolve: the row is the border
-/// constant, which is how the padded-arena path fills its pad rows as well.
+/// Applies the horizontal complex kernel to `image` row `source_y` into `dst`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn write_vertical_edge_row_complex<T, C, K, const N: usize>(
+pub(crate) fn write_horizontal_pass_row_complex<T, C, K, const N: usize>(
     dst: &mut [Complex<C>],
     row_buffer: &mut [T],
     image: &BlurImage<T>,
-    read_y: i64,
-    vertical_mode: EdgeMode,
+    source_y: usize,
     row_kernel_len: usize,
     horizontal_mode: EdgeMode,
     border_constant: Scalar,
@@ -256,20 +234,8 @@ pub(crate) fn write_vertical_edge_row_complex<T, C, K, const N: usize>(
 ) -> Result<(), BlurError>
 where
     T: Copy + Default + Debug + Send + Sync + 'static,
-    C: Copy + 'static,
-    f64: PrimitiveCast<T> + PrimitiveCast<C>,
+    f64: PrimitiveCast<T>,
 {
-    let height = image.size().height as i64;
-    let in_bounds = read_y >= 0 && read_y < height;
-    if !in_bounds && vertical_mode == EdgeMode::Constant {
-        write_constant_complex_row::<C, N>(dst, border_constant);
-        return Ok(());
-    }
-    let source_y = if in_bounds {
-        read_y as usize
-    } else {
-        clamp_edge!(vertical_mode, read_y, 0i64, height)
-    };
     write_arena_row::<T, N>(
         row_buffer,
         image,
@@ -302,7 +268,7 @@ where
     T: Copy + PrimitiveCast<F> + Default + Send + Sync + ComplexDispatch<T, F> + Debug,
     F: ToStorage<T> + Mul<F> + MulAdd<F, Output = F> + Send + Sync + PartialEq + Default,
     i32: PrimitiveCast<F>,
-    f64: PrimitiveCast<T> + PrimitiveCast<F>,
+    f64: PrimitiveCast<T>,
 {
     image.check_layout_channels(N)?;
     destination.check_layout_channels(N, Some(image))?;
@@ -340,164 +306,95 @@ where
 
     let dest_stride = destination.row_stride() as usize;
 
-    if thread_count > 1 {
-        destination
-            .data
-            .borrow_mut()
-            .tb_par_chunks_mut(dest_stride * tile_size as usize)
-            .for_each_enumerated(&pool, |cy, dst_rows| {
-                let source_y = cy * tile_size as usize;
-                let mut buffer = vec![Complex::<F>::default(); row_stride * column_kernel.len()];
+    let border_pixel = vertical_border_pixel::<T, Complex<F>, N>(
+        edge_modes.vertical,
+        row_kernel.len(),
+        border_constant,
+        |arena, src, dst, size| row_handler(arena, src, dst, size, row_kernel),
+    );
 
-                let pad_w = row_kernel.len() / 2;
-                let mut row_buffer = vec![T::default(); image_size.width * N + pad_w * 2 * N];
+    let column_kernel_len = column_kernel.len();
+    let half_kernel = column_kernel_len / 2;
 
-                let column_kernel_len = column_kernel.len();
+    // Filters `rows_count` output rows starting at image row `source_y`.
+    let filter_tile =
+        |source_y: usize, rows_count: usize, dst_rows: &mut [T]| -> Result<(), BlurError> {
+            let mut buffer = vec![Complex::<F>::default(); row_stride * column_kernel_len];
 
-                let mut start_ky = column_kernel_len / 2 + 1;
+            let pad_w = row_kernel.len() / 2;
+            let mut row_buffer = vec![T::default(); image_size.width * N + pad_w * 2 * N];
 
-                start_ky %= column_kernel_len;
-
-                let half_kernel = column_kernel_len / 2;
-
-                // preload the rows above this tile; the first output row
-                // overwrites slot 0, so the preload starts one row higher
-                let first_read_y = source_y as i64 - half_kernel as i64 - 1;
-                for (src_y, dst) in buffer[..(half_kernel + 1) * row_stride]
-                    .chunks_exact_mut(row_stride)
-                    .enumerate()
-                {
-                    write_vertical_edge_row_complex::<T, F, F, N>(
-                        dst,
-                        &mut row_buffer,
-                        image,
-                        first_read_y + src_y as i64,
-                        edge_modes.vertical,
-                        row_kernel.len(),
-                        edge_modes.horizontal,
-                        border_constant,
-                        row_handler,
-                        row_kernel,
-                    )
-                    .unwrap();
-                }
-
-                let rows_count = dst_rows.len() / dest_stride;
-
-                for (y, dy) in
-                    (source_y..source_y + rows_count + half_kernel).zip(0..rows_count + half_kernel)
-                {
-                    write_vertical_edge_row_complex::<T, F, F, N>(
-                        &mut buffer[start_ky * row_stride..(start_ky + 1) * row_stride],
-                        &mut row_buffer,
-                        image,
-                        y as i64,
-                        edge_modes.vertical,
-                        row_kernel.len(),
-                        edge_modes.horizontal,
-                        border_constant,
-                        row_handler,
-                        row_kernel,
-                    )
-                    .unwrap();
-
-                    if dy >= half_kernel {
-                        let mut brows = vec![buffer.as_slice(); column_kernel_len];
-
-                        for (i, brow) in brows.iter_mut().enumerate() {
-                            let ky = (i + start_ky + 1) % column_kernel_len;
-                            *brow = &buffer[ky * row_stride..(ky + 1) * row_stride];
-                        }
-
-                        let dy = dy - half_kernel;
-
-                        let dst = &mut dst_rows[dy * dest_stride..(dy + 1) * dest_stride];
-
-                        column_handler(
-                            Arena::new(image_size.width, half_kernel, 0, half_kernel, N),
-                            &brows,
-                            dst,
-                            image_size,
-                            column_kernel,
-                        );
-                    }
-
-                    start_ky += 1;
-                    start_ky %= column_kernel_len;
-                }
-            });
-    } else {
-        let mut buffer = vec![Complex::<F>::default(); row_stride * column_kernel.len()];
-
-        let pad_w = row_kernel.len() / 2;
-        let mut row_buffer = vec![T::default(); image_size.width * N + pad_w * 2 * N];
-
-        let column_kernel_len = column_kernel.len();
-
-        let half_kernel = column_kernel_len / 2;
-
-        // preload the rows above the image
-        for (src_y, dst) in buffer[..(half_kernel + 1) * row_stride]
-            .chunks_exact_mut(row_stride)
-            .enumerate()
-        {
-            write_vertical_edge_row_complex::<T, F, F, N>(
-                dst,
-                &mut row_buffer,
-                image,
-                src_y as i64 - half_kernel as i64,
+            let mut rows = EdgeRowWriter::<Complex<F>, N>::new(
                 edge_modes.vertical,
-                row_kernel.len(),
-                edge_modes.horizontal,
-                border_constant,
-                row_handler,
-                row_kernel,
-            )?;
-        }
-
-        let mut start_ky = column_kernel_len / 2 + 1;
-
-        start_ky %= column_kernel_len;
-
-        for y in 1..image_size.height + half_kernel {
-            write_vertical_edge_row_complex::<T, F, F, N>(
-                &mut buffer[start_ky * row_stride..(start_ky + 1) * row_stride],
-                &mut row_buffer,
-                image,
-                y as i64,
-                edge_modes.vertical,
-                row_kernel.len(),
-                edge_modes.horizontal,
-                border_constant,
-                row_handler,
-                row_kernel,
-            )?;
-
-            if y >= half_kernel {
-                let mut brows = vec![buffer.as_slice(); column_kernel_len];
-
-                for (i, brow) in brows.iter_mut().enumerate() {
-                    let ky = (i + start_ky + 1) % column_kernel_len;
-                    *brow = &buffer[ky * row_stride..(ky + 1) * row_stride];
-                }
-
-                let dy = y - half_kernel;
-
-                let dst =
-                    &mut destination.data.borrow_mut()[dy * dest_stride..(dy + 1) * dest_stride];
-
-                column_handler(
-                    Arena::new(image_size.width, half_kernel, 0, half_kernel, N),
-                    &brows,
+                image_size.height,
+                border_pixel,
+            );
+            let mut filter_row = |y: usize, dst: &mut [Complex<F>]| {
+                write_horizontal_pass_row_complex::<T, F, F, N>(
                     dst,
-                    image_size,
-                    column_kernel,
-                );
+                    &mut row_buffer,
+                    image,
+                    y,
+                    row_kernel.len(),
+                    edge_modes.horizontal,
+                    border_constant,
+                    row_handler,
+                    row_kernel,
+                )
+            };
+
+            // preload the rows above the first output row; slot 0 is taken by
+            // the row that completes the first window
+            for slot in 1..=half_kernel {
+                let read_y = source_y as i64 + slot as i64 - half_kernel as i64 - 1;
+                rows.write(&mut buffer, row_stride, slot, read_y, &mut filter_row)?;
             }
 
-            start_ky += 1;
-            start_ky %= column_kernel_len;
-        }
+            let mut start_ky = (half_kernel + 1) % column_kernel_len;
+
+            for dy in 0..rows_count + half_kernel {
+                let read_y = (source_y + dy) as i64;
+                rows.write(&mut buffer, row_stride, start_ky, read_y, &mut filter_row)?;
+
+                if dy >= half_kernel {
+                    let mut brows = vec![buffer.as_slice(); column_kernel_len];
+
+                    for (i, brow) in brows.iter_mut().enumerate() {
+                        let ky = (i + start_ky + 1) % column_kernel_len;
+                        *brow = &buffer[ky * row_stride..(ky + 1) * row_stride];
+                    }
+
+                    let dy = dy - half_kernel;
+
+                    let dst =
+                        &mut dst_rows[dy * dest_stride..dy * dest_stride + image_size.width * N];
+
+                    column_handler(
+                        Arena::new(image_size.width, half_kernel, 0, half_kernel, N),
+                        &brows,
+                        dst,
+                        image_size,
+                        column_kernel,
+                    );
+                }
+
+                start_ky += 1;
+                start_ky %= column_kernel_len;
+            }
+            Ok(())
+        };
+
+    if thread_count > 1 {
+        destination
+            .projected()
+            .tb_par_chunks_mut(dest_stride * tile_size as usize)
+            .for_each_enumerated(&pool, |cy, dst_rows| {
+                // the last row of the image is not padded to the full stride
+                let rows_count = dst_rows.len().div_ceil(dest_stride);
+                filter_tile(cy * tile_size as usize, rows_count, dst_rows).unwrap();
+            });
+    } else {
+        filter_tile(0, image_size.height, destination.projected())?;
     }
 
     Ok(())
@@ -590,6 +487,7 @@ mod tests {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_complex<const N: usize>(
         width: usize,
         height: usize,
@@ -597,6 +495,7 @@ mod tests {
         row_kernel: &[Complex<f32>],
         column_kernel: &[Complex<f32>],
         modes: EdgeMode2D,
+        border: Scalar,
         threading: ThreadingPolicy,
     ) -> Vec<u16> {
         let channels = match N {
@@ -614,7 +513,7 @@ mod tests {
                 row_kernel,
                 column_kernel,
                 modes,
-                Scalar::default(),
+                border,
                 threading,
             )
             .unwrap();
@@ -622,6 +521,7 @@ mod tests {
         dst
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_complex_q<const N: usize>(
         width: usize,
         height: usize,
@@ -629,6 +529,7 @@ mod tests {
         row_kernel: &[Complex<f32>],
         column_kernel: &[Complex<f32>],
         modes: EdgeMode2D,
+        border: Scalar,
         threading: ThreadingPolicy,
     ) -> Vec<u16> {
         let channels = match N {
@@ -646,7 +547,7 @@ mod tests {
                 row_kernel,
                 column_kernel,
                 modes,
-                Scalar::default(),
+                border,
                 threading,
             )
             .unwrap();
@@ -654,6 +555,7 @@ mod tests {
         dst
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_exact<const N: usize>(
         width: usize,
         height: usize,
@@ -661,6 +563,7 @@ mod tests {
         row_kernel: &[f32],
         column_kernel: &[f32],
         modes: EdgeMode2D,
+        border: Scalar,
         threading: ThreadingPolicy,
     ) -> Vec<u16> {
         let channels = match N {
@@ -678,7 +581,7 @@ mod tests {
                 row_kernel,
                 column_kernel,
                 modes,
-                Scalar::default(),
+                border,
                 threading,
             )
             .unwrap();
@@ -733,6 +636,7 @@ mod tests {
                         &row_kernel,
                         &column_kernel,
                         modes,
+                        Scalar::default(),
                         threading,
                     );
                     let want = run_exact::<1>(
@@ -742,6 +646,7 @@ mod tests {
                         &row_values,
                         &column_values,
                         modes,
+                        Scalar::default(),
                         threading,
                     );
                     assert_close(&got, &want, 1, &what);
@@ -785,6 +690,7 @@ mod tests {
                         &row_kernel,
                         &column_kernel,
                         modes,
+                        Scalar::default(),
                         threading,
                     );
                     let want = run_exact::<1>(
@@ -794,11 +700,125 @@ mod tests {
                         &row_values,
                         &column_values,
                         modes,
+                        Scalar::default(),
                         threading,
                     );
-                    assert_close(&got, &want, 256, &what);
+                    assert_close(&got, &want, 16, &what);
                 }
             }
+        }
+    }
+    const THREADINGS: [(&str, ThreadingPolicy); 2] = [
+        ("single", ThreadingPolicy::Single),
+        (
+            "threaded",
+            ThreadingPolicy::Fixed(std::num::NonZeroUsize::new(2).unwrap()),
+        ),
+    ];
+
+    /// The row kernel filters the constant border rows as well, so a row
+    /// kernel with a gain other than one scales them in the complex paths the
+    /// same way as in the exact one.
+    #[test]
+    fn complex_vertical_constant_applies_row_kernel_gain() {
+        let width = 6usize;
+        let height = 12usize;
+        let src = gradient(width, height);
+        let row_values = [0.5f32, 1.0, 0.25];
+        let row_kernel = real_kernel(&row_values);
+        let border = Scalar::dup(3000.0);
+        let modes = EdgeMode2D::anisotropy(EdgeMode::Clamp, EdgeMode::Constant);
+
+        for &taps in &[3usize, 9, 63] {
+            let column_values = asymmetric(taps);
+            let column_kernel = real_kernel(&column_values);
+            for (label, threading) in THREADINGS {
+                let want = run_exact::<1>(
+                    width,
+                    height,
+                    &src,
+                    &row_values,
+                    &column_values,
+                    modes,
+                    border,
+                    threading,
+                );
+                let got = run_complex::<1>(
+                    width,
+                    height,
+                    &src,
+                    &row_kernel,
+                    &column_kernel,
+                    modes,
+                    border,
+                    threading,
+                );
+                assert_close(&got, &want, 2, &format!("complex, {taps} taps, {label}"));
+                let got = run_complex_q::<1>(
+                    width,
+                    height,
+                    &src,
+                    &row_kernel,
+                    &column_kernel,
+                    modes,
+                    border,
+                    threading,
+                );
+                assert_close(
+                    &got,
+                    &want,
+                    32,
+                    &format!("fixed point, {taps} taps, {label}"),
+                );
+            }
+        }
+    }
+
+    /// A one-tap column kernel leaves only the horizontal pass, and every
+    /// output row has to be written, the first one included.
+    #[test]
+    fn complex_single_tap_column_kernel_writes_every_row() {
+        let width = 6usize;
+        let height = 5usize;
+        let src = gradient(width, height);
+        let row_values = asymmetric(5);
+        let row_kernel = real_kernel(&row_values);
+        let column_kernel = real_kernel(&[1.0]);
+        let modes = EdgeMode2D::new(EdgeMode::Clamp);
+
+        for (label, threading) in THREADINGS {
+            let want = run_exact::<1>(
+                width,
+                height,
+                &src,
+                &row_values,
+                &[1.0],
+                modes,
+                Scalar::default(),
+                threading,
+            );
+            let got = run_complex::<1>(
+                width,
+                height,
+                &src,
+                &row_kernel,
+                &column_kernel,
+                modes,
+                Scalar::default(),
+                threading,
+            );
+            assert_close(&got, &want, 1, &format!("complex, {label}"));
+            let got = run_complex_q::<1>(
+                width,
+                height,
+                &src,
+                &row_kernel,
+                &column_kernel,
+                modes,
+                Scalar::default(),
+                threading,
+            );
+            assert_close(&got, &want, 16, &format!("fixed point, {label}"));
         }
     }
 }
