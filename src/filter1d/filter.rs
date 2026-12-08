@@ -37,7 +37,9 @@ use crate::filter1d::filter_scan::{is_symmetric_1d, scan_se_1d_flat};
 use crate::primitives::PrimitiveCast;
 use crate::safe_math::{SafeAdd, SafeMul};
 use crate::to_storage::ToStorage;
-use crate::{BlurError, BlurImage, BlurImageMut, EdgeMode2D, ImageSize, Scalar, ThreadingPolicy};
+use crate::{
+    BlurError, BlurImage, BlurImageMut, EdgeMode, EdgeMode2D, ImageSize, Scalar, ThreadingPolicy,
+};
 use novtb::{ParallelZonedIterator, TbSliceMut};
 use num_traits::MulAdd;
 use std::fmt::Debug;
@@ -333,6 +335,101 @@ where
     Ok(())
 }
 
+/// Fills `row` with the per-channel border constant.
+#[inline]
+pub(crate) fn write_constant_row<T, const N: usize>(row: &mut [T], border_constant: Scalar)
+where
+    T: Copy + 'static,
+    f64: PrimitiveCast<T>,
+{
+    let constant: [T; N] = std::array::from_fn(|i| border_constant[i].cast_());
+    for pixel in row.as_chunks_mut::<N>().0.iter_mut() {
+        pixel.copy_from_slice(&constant);
+    }
+}
+
+/// Applies the horizontal kernel to `image` row `source_y` into `dst`.
+#[allow(clippy::too_many_arguments)]
+fn write_horizontal_pass_row<T, F, const N: usize>(
+    dst: &mut [T],
+    row_buffer: &mut [T],
+    image: &BlurImage<T>,
+    source_y: usize,
+    row_kernel_len: usize,
+    horizontal_mode: EdgeMode,
+    border_constant: Scalar,
+    row_handler: fn(Arena, &[T], &mut [T], ImageSize, &[F]),
+    scanned_row_kernel: &[F],
+) -> Result<(), BlurError>
+where
+    T: Copy + Default + Debug + Send + Sync + 'static,
+    f64: PrimitiveCast<T>,
+{
+    write_arena_row::<T, N>(
+        row_buffer,
+        image,
+        source_y,
+        KernelShape::new(row_kernel_len, 0),
+        horizontal_mode,
+        border_constant,
+    )?;
+    let image_size = image.size();
+    row_handler(
+        Arena::new(image_size.width, 1, row_kernel_len / 2, 0, N),
+        row_buffer,
+        dst,
+        image_size,
+        scanned_row_kernel,
+    );
+    Ok(())
+}
+
+/// Writes the horizontally filtered row that a vertical tap reads at
+/// `read_y`, honouring the vertical edge mode.
+///
+/// `EdgeMode::Constant` has no row to resolve: the row is the border
+/// constant, which is how the padded-arena path fills its pad rows as well.
+#[allow(clippy::too_many_arguments)]
+fn write_vertical_edge_row<T, F, const N: usize>(
+    dst: &mut [T],
+    row_buffer: &mut [T],
+    image: &BlurImage<T>,
+    read_y: i64,
+    vertical_mode: EdgeMode,
+    row_kernel_len: usize,
+    horizontal_mode: EdgeMode,
+    border_constant: Scalar,
+    row_handler: fn(Arena, &[T], &mut [T], ImageSize, &[F]),
+    scanned_row_kernel: &[F],
+) -> Result<(), BlurError>
+where
+    T: Copy + Default + Debug + Send + Sync + 'static,
+    f64: PrimitiveCast<T>,
+{
+    let height = image.size().height as i64;
+    let in_bounds = read_y >= 0 && read_y < height;
+    if !in_bounds && vertical_mode == EdgeMode::Constant {
+        write_constant_row::<T, N>(dst, border_constant);
+        return Ok(());
+    }
+    let source_y = if in_bounds {
+        read_y as usize
+    } else {
+        clamp_edge!(vertical_mode, read_y, 0i64, height)
+    };
+    write_horizontal_pass_row::<T, F, N>(
+        dst,
+        row_buffer,
+        image,
+        source_y,
+        row_kernel_len,
+        horizontal_mode,
+        border_constant,
+        row_handler,
+        scanned_row_kernel,
+    )
+}
+
 fn filter_1d_exact_sliding_buffer<T, F, const N: usize>(
     image: &BlurImage<T>,
     destination: &mut BlurImageMut<T>,
@@ -413,64 +510,26 @@ where
 
                 let half_kernel = column_kernel_len / 2;
 
-                // preload top edge
-                if source_y == 0 {
-                    let pad_w = scanned_row_kernel.len() / 2;
-                    if row_buffer.is_empty() {
-                        row_buffer = vec![T::default(); image_size.width * N + pad_w * 2 * N];
-                    }
-                    write_arena_row::<T, N>(
+                // preload the rows above this tile; the first output row
+                // overwrites slot 0, so the preload starts one row higher
+                let first_read_y = source_y as i64 - half_kernel as i64 - 1;
+                for (src_y, dst) in buffer[..(half_kernel + 1) * row_stride]
+                    .chunks_exact_mut(row_stride)
+                    .enumerate()
+                {
+                    write_vertical_edge_row::<T, F, N>(
+                        dst,
                         &mut row_buffer,
                         image,
-                        0,
-                        KernelShape::new(row_kernel.len(), 0),
+                        first_read_y + src_y as i64,
+                        edge_modes.vertical,
+                        row_kernel.len(),
                         edge_modes.horizontal,
                         border_constant,
+                        row_handler,
+                        &scanned_row_kernel,
                     )
                     .unwrap();
-                    row_handler(
-                        Arena::new(image_size.width, 1, row_kernel.len() / 2, 0, N),
-                        &row_buffer,
-                        &mut buffer[..row_stride],
-                        image_size,
-                        &scanned_row_kernel,
-                    );
-
-                    let (src_row, rest) = buffer.split_at_mut(row_stride);
-                    for dst in rest.chunks_exact_mut(row_stride).take(half_kernel) {
-                        for (dst, src) in dst.iter_mut().zip(src_row.iter()) {
-                            *dst = *src;
-                        }
-                    }
-                } else {
-                    for src_y in 0..=half_kernel {
-                        let s_y = clamp_edge!(
-                            edge_modes.vertical,
-                            src_y as i64 + source_y as i64 - half_kernel as i64 - 1,
-                            0i64,
-                            image_size.height as i64
-                        );
-                        let pad_w = scanned_row_kernel.len() / 2;
-                        if row_buffer.is_empty() {
-                            row_buffer = vec![T::default(); image_size.width * N + pad_w * 2 * N];
-                        }
-                        write_arena_row::<T, N>(
-                            &mut row_buffer,
-                            image,
-                            s_y,
-                            KernelShape::new(row_kernel.len(), 0),
-                            edge_modes.horizontal,
-                            border_constant,
-                        )
-                        .unwrap();
-                        row_handler(
-                            Arena::new(image_size.width, 1, row_kernel.len() / 2, 0, N),
-                            &row_buffer,
-                            &mut buffer[src_y * row_stride..(src_y + 1) * row_stride],
-                            image_size,
-                            &scanned_row_kernel,
-                        );
-                    }
                 }
 
                 let rows_count = dst_rows.len() / dest_stride;
@@ -478,33 +537,19 @@ where
                 for (y, dy) in
                     (source_y..source_y + rows_count + half_kernel).zip(0..rows_count + half_kernel)
                 {
-                    let new_y = if y < image_size.height {
-                        y
-                    } else {
-                        clamp_edge!(
-                            edge_modes.vertical,
-                            y as i64,
-                            0i64,
-                            image_size.height as i64
-                        )
-                    };
-
-                    write_arena_row::<T, N>(
+                    write_vertical_edge_row::<T, F, N>(
+                        &mut buffer[start_ky * row_stride..(start_ky + 1) * row_stride],
                         &mut row_buffer,
                         image,
-                        new_y,
-                        KernelShape::new(row_kernel.len(), 0),
+                        y as i64,
+                        edge_modes.vertical,
+                        row_kernel.len(),
                         edge_modes.horizontal,
                         border_constant,
+                        row_handler,
+                        &scanned_row_kernel,
                     )
                     .unwrap();
-                    row_handler(
-                        Arena::new(image_size.width, 1, row_kernel.len() / 2, 0, N),
-                        &row_buffer,
-                        &mut buffer[start_ky * row_stride..(start_ky + 1) * row_stride],
-                        image_size,
-                        &scanned_row_kernel,
-                    );
 
                     if dy >= half_kernel {
                         let mut brows = vec![image.data.as_ref(); column_kernel_len];
@@ -538,32 +583,27 @@ where
         let pad_w = scanned_row_kernel.len() / 2;
         let mut row_buffer = vec![T::default(); image_size.width * N + pad_w * 2 * N];
 
-        // preload top edge
-        write_arena_row::<T, N>(
-            &mut row_buffer,
-            image,
-            0,
-            KernelShape::new(row_kernel.len(), 0),
-            edge_modes.horizontal,
-            border_constant,
-        )?;
-        row_handler(
-            Arena::new(image_size.width, 1, row_kernel.len() / 2, 0, N),
-            &row_buffer,
-            &mut buffer[..row_stride],
-            image_size,
-            &scanned_row_kernel,
-        );
-
         let column_kernel_len = scanned_column_kernel.len();
 
         let half_kernel = column_kernel_len / 2;
 
-        let (src_row, rest) = buffer.split_at_mut(row_stride);
-        for dst in rest.chunks_exact_mut(row_stride).take(half_kernel) {
-            for (dst, src) in dst.iter_mut().zip(src_row.iter()) {
-                *dst = *src;
-            }
+        // preload the rows above the image
+        for (src_y, dst) in buffer[..(half_kernel + 1) * row_stride]
+            .chunks_exact_mut(row_stride)
+            .enumerate()
+        {
+            write_vertical_edge_row::<T, F, N>(
+                dst,
+                &mut row_buffer,
+                image,
+                src_y as i64 - half_kernel as i64,
+                edge_modes.vertical,
+                row_kernel.len(),
+                edge_modes.horizontal,
+                border_constant,
+                row_handler,
+                &scanned_row_kernel,
+            )?;
         }
 
         let mut start_ky = column_kernel_len / 2 + 1;
@@ -571,32 +611,18 @@ where
         start_ky %= column_kernel_len;
 
         for y in 1..image_size.height + half_kernel {
-            let new_y = if y < image_size.height {
-                y
-            } else {
-                clamp_edge!(
-                    edge_modes.vertical,
-                    y as i64,
-                    0i64,
-                    image_size.height as i64
-                )
-            };
-
-            write_arena_row::<T, N>(
+            write_vertical_edge_row::<T, F, N>(
+                &mut buffer[start_ky * row_stride..(start_ky + 1) * row_stride],
                 &mut row_buffer,
                 image,
-                new_y,
-                KernelShape::new(row_kernel.len(), 0),
+                y as i64,
+                edge_modes.vertical,
+                row_kernel.len(),
                 edge_modes.horizontal,
                 border_constant,
-            )?;
-            row_handler(
-                Arena::new(image_size.width, 1, row_kernel.len() / 2, 0, N),
-                &row_buffer,
-                &mut buffer[start_ky * row_stride..(start_ky + 1) * row_stride],
-                image_size,
+                row_handler,
                 &scanned_row_kernel,
-            );
+            )?;
 
             if y >= half_kernel {
                 let mut brows = vec![image.data.as_ref(); column_kernel_len];
@@ -641,14 +667,13 @@ pub(crate) fn create_brows<'a, T>(
     let mut brows: Vec<&[T]> = vec![&transient_image_slice[0..]; column_kernel_shape.height];
 
     for (k, row) in (0..column_kernel_shape.height).zip(brows.iter_mut()) {
-        if (y as i64 - pad_h as i64 + k as i64) < 0 {
-            *row = &top_pad[(pad_h - k - 1) * src_stride..];
-        } else if (y as i64 - pad_h as i64 + k as i64) as usize >= image_size.height {
-            *row = &bottom_pad[(k - pad_h - 1) * src_stride..];
+        let read_y = y as i64 - pad_h as i64 + k as i64;
+        if read_y < 0 {
+            *row = &top_pad[(read_y + pad_h as i64) as usize * src_stride..];
+        } else if read_y >= image_size.height as i64 {
+            *row = &bottom_pad[(read_y - image_size.height as i64) as usize * src_stride..];
         } else {
-            let fy = (y as i64 + k as i64 - pad_h as i64) as usize;
-            let start_offset = src_stride * fy;
-            *row = &transient_image_slice[start_offset..];
+            *row = &transient_image_slice[read_y as usize * src_stride..];
         }
     }
     brows
