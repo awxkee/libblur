@@ -114,7 +114,7 @@ fn fg_horizontal_pass_avx_u8_impl<const CN: usize>(
 
                     let ps01 = _mm256_cvtepi32_ps(summs0);
                     let ps23 = _mm256_cvtepi32_ps(summs1);
-                    let ps45 = _mm256_cvtepi32_ps(summs1);
+                    let ps45 = _mm256_cvtepi32_ps(summs2);
 
                     let r01 = _mm256_mul_ps(ps01, v_weight);
                     let r23 = _mm256_mul_ps(ps23, v_weight);
@@ -332,6 +332,155 @@ fn fg_vertical_pass_avx_u8_def<const CN: usize>(
     let mut xx = start;
 
     unsafe {
+        // Narrow path: the vertical pass is channel-agnostic, so walk the row 32 bytes
+        // at a time. The ring keeps raw u8 pixels, `diffs` is i16 (at most 255 * radius
+        // in magnitude, so this holds for radius <= 128) and only `summs` is 32-bit.
+        // Bit-exact with the 32-bit loops below.
+        if radius <= 128 {
+            let mut cx = start as usize * CN;
+            let max_x = width.min(end) as usize * CN;
+
+            if cx + 32 <= max_x {
+                // 32-byte loads and stores that straddle a cache line on every row are very
+                // slow, and a heap buffer is usually only 16-byte aligned. When the stride keeps
+                // the alignment the same on every row, start on a 32-byte boundary and finish
+                // the bytes before it as single-channel columns.
+                if stride % 32 == 0 {
+                    let misalignment = (bytes.get_ptr(0) as usize + cx) % 32;
+                    if misalignment != 0 && cx + (32 - misalignment) + 32 <= max_x {
+                        let head_end = cx + 32 - misalignment;
+                        fg_vertical_pass_avx_u8_def::<1>(
+                            bytes,
+                            stride,
+                            width * CN as u32,
+                            height,
+                            radius,
+                            cx as u32,
+                            head_end as u32,
+                            edge_mode,
+                        );
+                        cx = head_end;
+                    }
+                }
+
+                let ring = buffer.as_mut_ptr() as *mut u8;
+                // the ring only has to hold the 2 * radius + 1 window
+                let ring_mask = ((2 * radius_64 + 1) as u64).next_power_of_two() as i64 - 1;
+                let z = _mm256_setzero_si256();
+                let v_initial = _mm256_set1_epi32(initial_sum);
+                let start_y = 0 - 2 * radius_64;
+
+                while cx + 32 <= max_x {
+                    let mut diffs_lo = z;
+                    let mut diffs_hi = z;
+
+                    let mut summs0 = v_initial;
+                    let mut summs1 = v_initial;
+                    let mut summs2 = v_initial;
+                    let mut summs3 = v_initial;
+
+                    for y in start_y..height_wide {
+                        if y >= 0 {
+                            let current_y = (y * (stride as i64)) as usize;
+
+                            let p0 = _mm256_cvtps_epi32(_mm256_mul_ps(
+                                _mm256_cvtepi32_ps(summs0),
+                                v_weight,
+                            ));
+                            let p1 = _mm256_cvtps_epi32(_mm256_mul_ps(
+                                _mm256_cvtepi32_ps(summs1),
+                                v_weight,
+                            ));
+                            let p2 = _mm256_cvtps_epi32(_mm256_mul_ps(
+                                _mm256_cvtepi32_ps(summs2),
+                                v_weight,
+                            ));
+                            let p3 = _mm256_cvtps_epi32(_mm256_mul_ps(
+                                _mm256_cvtepi32_ps(summs3),
+                                v_weight,
+                            ));
+
+                            let j0 = _mm256_packus_epi32(p0, p1);
+                            let j1 = _mm256_packus_epi32(p2, p3);
+
+                            _mm256_storeu_si256(
+                                bytes.get_ptr(current_y + cx).cast(),
+                                _mm256_packus_epi16(j0, j1),
+                            );
+
+                            let d_stored =
+                                _mm256_loadu_si256(ring.add((y & ring_mask) as usize * 32).cast());
+                            let a_stored = _mm256_loadu_si256(
+                                ring.add(((y - radius_64) & ring_mask) as usize * 32).cast(),
+                            );
+
+                            let d_lo = _mm256_unpacklo_epi8(d_stored, z);
+                            let d_hi = _mm256_unpackhi_epi8(d_stored, z);
+
+                            diffs_lo = _mm256_add_epi16(
+                                diffs_lo,
+                                _mm256_sub_epi16(
+                                    _mm256_unpacklo_epi8(a_stored, z),
+                                    _mm256_add_epi16(d_lo, d_lo),
+                                ),
+                            );
+                            diffs_hi = _mm256_add_epi16(
+                                diffs_hi,
+                                _mm256_sub_epi16(
+                                    _mm256_unpackhi_epi8(a_stored, z),
+                                    _mm256_add_epi16(d_hi, d_hi),
+                                ),
+                            );
+                        } else if y + radius_64 >= 0 {
+                            let stored =
+                                _mm256_loadu_si256(ring.add((y & ring_mask) as usize * 32).cast());
+                            let d_lo = _mm256_unpacklo_epi8(stored, z);
+                            let d_hi = _mm256_unpackhi_epi8(stored, z);
+                            diffs_lo = _mm256_sub_epi16(diffs_lo, _mm256_add_epi16(d_lo, d_lo));
+                            diffs_hi = _mm256_sub_epi16(diffs_hi, _mm256_add_epi16(d_hi, d_hi));
+                        }
+
+                        let next_row_y = clamp_edge!(edge_mode, y + radius_64, 0, height_wide)
+                            * (stride as usize);
+
+                        let pixel_color = _mm256_loadu_si256(bytes.get_ptr(next_row_y + cx).cast());
+                        _mm256_storeu_si256(
+                            ring.add(((y + radius_64) & ring_mask) as usize * 32).cast(),
+                            pixel_color,
+                        );
+
+                        diffs_lo = _mm256_add_epi16(diffs_lo, _mm256_unpacklo_epi8(pixel_color, z));
+                        diffs_hi = _mm256_add_epi16(diffs_hi, _mm256_unpackhi_epi8(pixel_color, z));
+
+                        let s_lo = _mm256_srai_epi16::<15>(diffs_lo);
+                        let s_hi = _mm256_srai_epi16::<15>(diffs_hi);
+
+                        summs0 = _mm256_add_epi32(summs0, _mm256_unpacklo_epi16(diffs_lo, s_lo));
+                        summs1 = _mm256_add_epi32(summs1, _mm256_unpackhi_epi16(diffs_lo, s_lo));
+                        summs2 = _mm256_add_epi32(summs2, _mm256_unpacklo_epi16(diffs_hi, s_hi));
+                        summs3 = _mm256_add_epi32(summs3, _mm256_unpackhi_epi16(diffs_hi, s_hi));
+                    }
+
+                    cx += 32;
+                }
+
+                // fewer than 32 bytes left: finish them as single-channel columns
+                if cx < max_x {
+                    fg_vertical_pass_avx_u8_def::<1>(
+                        bytes,
+                        stride,
+                        width * CN as u32,
+                        height,
+                        radius,
+                        cx as u32,
+                        max_x as u32,
+                        edge_mode,
+                    );
+                }
+                return;
+            }
+        }
+
         while xx + 6 <= width.min(end) {
             let mut diffs0 = _mm256_setzero_si256();
             let mut diffs1 = _mm256_setzero_si256();

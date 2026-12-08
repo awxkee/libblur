@@ -26,7 +26,9 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
-use crate::neon::{load_u8_s32_fast, store_u8_s32, store_u8_s32_x4};
+use crate::neon::{
+    load_u8_rows_x4, load_u8_s32_fast, store_u8_rows_x4, store_u8_s32, store_u8_s32_x4,
+};
 use crate::stackblur::neon::NeonVectorI32x4;
 use crate::stackblur::stack_blur_pass::StackBlurWorkingPass;
 use crate::unsafe_slice::UnsafeSlice;
@@ -69,6 +71,180 @@ impl<const CN: usize> StackBlurWorkingPass<u8, CN> for HorizontalNeonStackBlurPa
             let div = (radius * 2) + 1;
 
             let mut yy = min_y;
+
+            // Narrow path: one pixel from each of 4 rows is packed into a single u8 vector,
+            // the stack keeps those raw bytes, `sum_in`/`sum_out` are u16 (at most
+            // 255 * (radius + 1), so this holds for radius <= 256) and only `sums` is 32-bit.
+            // Bit-exact with the 32-bit loop below.
+            if radius <= 256 {
+                let stacks_u8 = stacks.as_mut_ptr() as *mut u8;
+
+                while yy + 4 <= max_y {
+                    let mut sums0 = vdupq_n_u32(0);
+                    let mut sums1 = vdupq_n_u32(0);
+                    let mut sums2 = vdupq_n_u32(0);
+                    let mut sums3 = vdupq_n_u32(0);
+
+                    let mut sum_in_lo = vdupq_n_u16(0);
+                    let mut sum_in_hi = vdupq_n_u16(0);
+
+                    let mut src_ptr0 = stride as usize * yy;
+                    let mut src_ptr1 = stride as usize * (yy + 1);
+                    let mut src_ptr2 = stride as usize * (yy + 2);
+                    let mut src_ptr3 = stride as usize * (yy + 3);
+
+                    let src_pixel = load_u8_rows_x4::<CN>((
+                        pixels.get_ptr(src_ptr0),
+                        pixels.get_ptr(src_ptr1),
+                        pixels.get_ptr(src_ptr2),
+                        pixels.get_ptr(src_ptr3),
+                    ));
+                    let px_lo = vmovl_u8(vget_low_u8(src_pixel));
+                    let px_hi = vmovl_high_u8(src_pixel);
+
+                    for i in 0..=radius {
+                        vst1q_u8(stacks_u8.add(i as usize * 16), src_pixel);
+                    }
+
+                    // sum of weights 1..=radius + 1
+                    let w0 = vdupq_n_u32((radius + 1) * (radius + 2) / 2);
+                    sums0 = vmlaq_u32(sums0, vmovl_u16(vget_low_u16(px_lo)), w0);
+                    sums1 = vmlaq_u32(sums1, vmovl_high_u16(px_lo), w0);
+                    sums2 = vmlaq_u32(sums2, vmovl_u16(vget_low_u16(px_hi)), w0);
+                    sums3 = vmlaq_u32(sums3, vmovl_high_u16(px_hi), w0);
+
+                    let mut sum_out_lo = vmulq_n_u16(px_lo, radius as u16 + 1);
+                    let mut sum_out_hi = vmulq_n_u16(px_hi, radius as u16 + 1);
+
+                    for i in 1..=radius {
+                        if i <= wm {
+                            src_ptr0 += CN;
+                            src_ptr1 += CN;
+                            src_ptr2 += CN;
+                            src_ptr3 += CN;
+                        }
+
+                        let src_pixel = load_u8_rows_x4::<CN>((
+                            pixels.get_ptr(src_ptr0),
+                            pixels.get_ptr(src_ptr1),
+                            pixels.get_ptr(src_ptr2),
+                            pixels.get_ptr(src_ptr3),
+                        ));
+                        vst1q_u8(stacks_u8.add((i + radius) as usize * 16), src_pixel);
+
+                        let px_lo = vmovl_u8(vget_low_u8(src_pixel));
+                        let px_hi = vmovl_high_u8(src_pixel);
+
+                        let vj = vdup_n_u16((radius + 1 - i) as u16);
+
+                        sums0 = vmlal_u16(sums0, vget_low_u16(px_lo), vj);
+                        sums1 = vmlal_u16(sums1, vget_high_u16(px_lo), vj);
+                        sums2 = vmlal_u16(sums2, vget_low_u16(px_hi), vj);
+                        sums3 = vmlal_u16(sums3, vget_high_u16(px_hi), vj);
+
+                        sum_in_lo = vaddq_u16(sum_in_lo, px_lo);
+                        sum_in_hi = vaddq_u16(sum_in_hi, px_hi);
+                    }
+
+                    sp = radius;
+                    _xp = radius;
+                    if _xp > wm {
+                        _xp = wm;
+                    }
+
+                    src_ptr0 = CN * _xp as usize + yy * stride as usize;
+                    src_ptr1 = CN * _xp as usize + (yy + 1) * stride as usize;
+                    src_ptr2 = CN * _xp as usize + (yy + 2) * stride as usize;
+                    src_ptr3 = CN * _xp as usize + (yy + 3) * stride as usize;
+
+                    let mut dst_ptr0 = yy * stride as usize;
+                    let mut dst_ptr1 = (yy + 1) * stride as usize;
+                    let mut dst_ptr2 = (yy + 2) * stride as usize;
+                    let mut dst_ptr3 = (yy + 3) * stride as usize;
+
+                    for _ in 0..width {
+                        let scaled_val0 =
+                            vcvtaq_s32_f32(vmulq_f32(vcvtq_f32_u32(sums0), mul_value));
+                        let scaled_val1 =
+                            vcvtaq_s32_f32(vmulq_f32(vcvtq_f32_u32(sums1), mul_value));
+                        let scaled_val2 =
+                            vcvtaq_s32_f32(vmulq_f32(vcvtq_f32_u32(sums2), mul_value));
+                        let scaled_val3 =
+                            vcvtaq_s32_f32(vmulq_f32(vcvtq_f32_u32(sums3), mul_value));
+
+                        store_u8_rows_x4::<CN>(
+                            (
+                                pixels.get_ptr(dst_ptr0),
+                                pixels.get_ptr(dst_ptr1),
+                                pixels.get_ptr(dst_ptr2),
+                                pixels.get_ptr(dst_ptr3),
+                            ),
+                            int32x4x4_t(scaled_val0, scaled_val1, scaled_val2, scaled_val3),
+                        );
+
+                        dst_ptr0 += CN;
+                        dst_ptr1 += CN;
+                        dst_ptr2 += CN;
+                        dst_ptr3 += CN;
+
+                        sums0 = vsubw_u16(sums0, vget_low_u16(sum_out_lo));
+                        sums1 = vsubw_high_u16(sums1, sum_out_lo);
+                        sums2 = vsubw_u16(sums2, vget_low_u16(sum_out_hi));
+                        sums3 = vsubw_high_u16(sums3, sum_out_hi);
+
+                        stack_start = sp + div - radius;
+                        if stack_start >= div {
+                            stack_start -= div;
+                        }
+
+                        let stack_ptr = stacks_u8.add(stack_start as usize * 16);
+                        let stack_val = vld1q_u8(stack_ptr);
+
+                        sum_out_lo = vsubw_u8(sum_out_lo, vget_low_u8(stack_val));
+                        sum_out_hi = vsubw_high_u8(sum_out_hi, stack_val);
+
+                        if _xp < wm {
+                            src_ptr0 += CN;
+                            src_ptr1 += CN;
+                            src_ptr2 += CN;
+                            src_ptr3 += CN;
+
+                            _xp += 1;
+                        }
+
+                        let src_pixel = load_u8_rows_x4::<CN>((
+                            pixels.get_ptr(src_ptr0),
+                            pixels.get_ptr(src_ptr1),
+                            pixels.get_ptr(src_ptr2),
+                            pixels.get_ptr(src_ptr3),
+                        ));
+                        vst1q_u8(stack_ptr, src_pixel);
+
+                        sum_in_lo = vaddw_u8(sum_in_lo, vget_low_u8(src_pixel));
+                        sum_in_hi = vaddw_high_u8(sum_in_hi, src_pixel);
+
+                        sums0 = vaddw_u16(sums0, vget_low_u16(sum_in_lo));
+                        sums1 = vaddw_high_u16(sums1, sum_in_lo);
+                        sums2 = vaddw_u16(sums2, vget_low_u16(sum_in_hi));
+                        sums3 = vaddw_high_u16(sums3, sum_in_hi);
+
+                        sp += 1;
+                        if sp >= div {
+                            sp = 0;
+                        }
+
+                        let stack_val = vld1q_u8(stacks_u8.add(sp as usize * 16));
+
+                        sum_out_lo = vaddw_u8(sum_out_lo, vget_low_u8(stack_val));
+                        sum_out_hi = vaddw_high_u8(sum_out_hi, stack_val);
+
+                        sum_in_lo = vsubw_u8(sum_in_lo, vget_low_u8(stack_val));
+                        sum_in_hi = vsubw_high_u8(sum_in_hi, stack_val);
+                    }
+
+                    yy += 4;
+                }
+            }
 
             while yy + 4 <= max_y {
                 let mut sums0 = vdupq_n_s32(0i32);

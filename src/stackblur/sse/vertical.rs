@@ -76,6 +76,149 @@ impl<const CN: usize> VerticalSseStackBlurPass<CN> {
 
             let mut cx = min_x;
 
+            // Narrow path: the stack keeps raw u8 pixels, `sum_in`/`sum_out` are 16-bit and only
+            // `sums` is 32-bit. `sums` is advanced by the sign-extended 16-bit difference
+            // `sum_in - sum_out`, which fits i16 while 255 * (radius + 1) <= 32767, so this
+            // holds for radius <= 127. Bit-exact with the 32-bit loops below.
+            if radius <= 127 {
+                let stacks_u8 = stacks.as_mut_ptr() as *mut u8;
+                let z = _mm_setzero_si128();
+
+                while cx + 16 <= max_x {
+                    let mut sum_in_lo = z;
+                    let mut sum_in_hi = z;
+
+                    let mut src_ptr = cx; // x,0
+
+                    let src_pixel = _mm_loadu_si128(pixels.get_ptr(src_ptr).cast());
+                    let px_lo = _mm_unpacklo_epi8(src_pixel, z);
+                    let px_hi = _mm_unpackhi_epi8(src_pixel, z);
+
+                    for i in 0..=radius {
+                        _mm_storeu_si128(stacks_u8.add(i as usize * 16).cast(), src_pixel);
+                    }
+
+                    // sum of weights 1..=radius + 1, at most 8256 here
+                    let w0 = _mm_set1_epi32(((radius + 1) * (radius + 2) / 2) as i32);
+                    let mut sums0 = _mm_madd_epi16(_mm_unpacklo_epi16(px_lo, z), w0);
+                    let mut sums1 = _mm_madd_epi16(_mm_unpackhi_epi16(px_lo, z), w0);
+                    let mut sums2 = _mm_madd_epi16(_mm_unpacklo_epi16(px_hi, z), w0);
+                    let mut sums3 = _mm_madd_epi16(_mm_unpackhi_epi16(px_hi, z), w0);
+
+                    let wr = _mm_set1_epi16(radius as i16 + 1);
+                    let mut sum_out_lo = _mm_mullo_epi16(px_lo, wr);
+                    let mut sum_out_hi = _mm_mullo_epi16(px_hi, wr);
+
+                    for i in 1..=radius {
+                        if i <= hm {
+                            src_ptr += stride as usize;
+                        }
+
+                        let src_pixel = _mm_loadu_si128(pixels.get_ptr(src_ptr).cast());
+                        _mm_storeu_si128(
+                            stacks_u8.add((i + radius) as usize * 16).cast(),
+                            src_pixel,
+                        );
+
+                        let px_lo = _mm_unpacklo_epi8(src_pixel, z);
+                        let px_hi = _mm_unpackhi_epi8(src_pixel, z);
+
+                        let vj = _mm_set1_epi32(radius as i32 + 1 - i as i32);
+
+                        sums0 =
+                            _mm_add_epi32(sums0, _mm_madd_epi16(_mm_unpacklo_epi16(px_lo, z), vj));
+                        sums1 =
+                            _mm_add_epi32(sums1, _mm_madd_epi16(_mm_unpackhi_epi16(px_lo, z), vj));
+                        sums2 =
+                            _mm_add_epi32(sums2, _mm_madd_epi16(_mm_unpacklo_epi16(px_hi, z), vj));
+                        sums3 =
+                            _mm_add_epi32(sums3, _mm_madd_epi16(_mm_unpackhi_epi16(px_hi, z), vj));
+
+                        sum_in_lo = _mm_add_epi16(sum_in_lo, px_lo);
+                        sum_in_hi = _mm_add_epi16(sum_in_hi, px_hi);
+                    }
+
+                    sp = radius;
+                    yp = radius;
+                    if yp > hm {
+                        yp = hm;
+                    }
+                    src_ptr = cx + yp as usize * stride as usize;
+                    let mut dst_ptr = cx;
+                    for _ in 0..height {
+                        let a0 = _mm_mul_ps(_mm_cvtepi32_ps(sums0), v_mul_value);
+                        let a1 = _mm_mul_ps(_mm_cvtepi32_ps(sums1), v_mul_value);
+                        let a2 = _mm_mul_ps(_mm_cvtepi32_ps(sums2), v_mul_value);
+                        let a3 = _mm_mul_ps(_mm_cvtepi32_ps(sums3), v_mul_value);
+
+                        let jv0 = _mm_packus_epi32(_mm_cvtps_epi32(a0), _mm_cvtps_epi32(a1));
+                        let jv1 = _mm_packus_epi32(_mm_cvtps_epi32(a2), _mm_cvtps_epi32(a3));
+
+                        _mm_storeu_si128(
+                            pixels.get_ptr(dst_ptr).cast(),
+                            _mm_packus_epi16(jv0, jv1),
+                        );
+
+                        dst_ptr += stride as usize;
+
+                        stack_start = sp + div - radius;
+                        if stack_start >= div {
+                            stack_start -= div;
+                        }
+
+                        let stack_ptr = stacks_u8.add(stack_start as usize * 16);
+                        let stack_old = _mm_loadu_si128(stack_ptr.cast());
+
+                        if yp < hm {
+                            src_ptr += stride as usize; // stride
+                            yp += 1;
+                        }
+
+                        let src_pixel = _mm_loadu_si128(pixels.get_ptr(src_ptr).cast());
+                        _mm_storeu_si128(stack_ptr.cast(), src_pixel);
+
+                        sum_in_lo = _mm_add_epi16(sum_in_lo, _mm_unpacklo_epi8(src_pixel, z));
+                        sum_in_hi = _mm_add_epi16(sum_in_hi, _mm_unpackhi_epi8(src_pixel, z));
+
+                        // sums += sum_in - sum_out
+                        let d_lo = _mm_sub_epi16(sum_in_lo, sum_out_lo);
+                        let d_hi = _mm_sub_epi16(sum_in_hi, sum_out_hi);
+                        let s_lo = _mm_srai_epi16::<15>(d_lo);
+                        let s_hi = _mm_srai_epi16::<15>(d_hi);
+
+                        sums0 = _mm_add_epi32(sums0, _mm_unpacklo_epi16(d_lo, s_lo));
+                        sums1 = _mm_add_epi32(sums1, _mm_unpackhi_epi16(d_lo, s_lo));
+                        sums2 = _mm_add_epi32(sums2, _mm_unpacklo_epi16(d_hi, s_hi));
+                        sums3 = _mm_add_epi32(sums3, _mm_unpackhi_epi16(d_hi, s_hi));
+
+                        sp += 1;
+
+                        if sp >= div {
+                            sp = 0;
+                        }
+
+                        let stack_next = _mm_loadu_si128(stacks_u8.add(sp as usize * 16).cast());
+                        let next_lo = _mm_unpacklo_epi8(stack_next, z);
+                        let next_hi = _mm_unpackhi_epi8(stack_next, z);
+
+                        // sum_out += next - old
+                        sum_out_lo = _mm_add_epi16(
+                            sum_out_lo,
+                            _mm_sub_epi16(next_lo, _mm_unpacklo_epi8(stack_old, z)),
+                        );
+                        sum_out_hi = _mm_add_epi16(
+                            sum_out_hi,
+                            _mm_sub_epi16(next_hi, _mm_unpackhi_epi8(stack_old, z)),
+                        );
+
+                        sum_in_lo = _mm_sub_epi16(sum_in_lo, next_lo);
+                        sum_in_hi = _mm_sub_epi16(sum_in_hi, next_hi);
+                    }
+
+                    cx += 16;
+                }
+            }
+
             while cx + 8 <= max_x {
                 let mut sums0 = _mm_setzero_si128();
                 let mut sums1 = _mm_setzero_si128();

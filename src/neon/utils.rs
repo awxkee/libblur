@@ -120,6 +120,95 @@ pub unsafe fn store_u8_s32_x4<const CN: usize>(
 }
 
 #[allow(dead_code)]
+/// Packs one pixel from each of 4 rows into a single vector, row `k` at bytes `k * 4..k * 4 + CN`,
+/// unused bytes are zero.
+#[inline(always)]
+pub(crate) unsafe fn load_u8_rows_x4<const CN: usize>(
+    ptr: (*const u8, *const u8, *const u8, *const u8),
+) -> uint8x16_t {
+    unsafe {
+        if CN == 4 {
+            let mut v = vdupq_n_u32(0);
+            v = vld1q_lane_u32::<0>(ptr.0 as *const u32, v);
+            v = vld1q_lane_u32::<1>(ptr.1 as *const u32, v);
+            v = vld1q_lane_u32::<2>(ptr.2 as *const u32, v);
+            v = vld1q_lane_u32::<3>(ptr.3 as *const u32, v);
+            vreinterpretq_u8_u32(v)
+        } else if CN == 3 {
+            let mut v = vdupq_n_u16(0);
+            v = vld1q_lane_u16::<0>(ptr.0 as *const u16, v);
+            v = vld1q_lane_u16::<2>(ptr.1 as *const u16, v);
+            v = vld1q_lane_u16::<4>(ptr.2 as *const u16, v);
+            v = vld1q_lane_u16::<6>(ptr.3 as *const u16, v);
+            let mut v = vreinterpretq_u8_u16(v);
+            v = vld1q_lane_u8::<2>(ptr.0.add(2), v);
+            v = vld1q_lane_u8::<6>(ptr.1.add(2), v);
+            v = vld1q_lane_u8::<10>(ptr.2.add(2), v);
+            v = vld1q_lane_u8::<14>(ptr.3.add(2), v);
+            v
+        } else if CN == 2 {
+            let mut v = vdupq_n_u16(0);
+            v = vld1q_lane_u16::<0>(ptr.0 as *const u16, v);
+            v = vld1q_lane_u16::<2>(ptr.1 as *const u16, v);
+            v = vld1q_lane_u16::<4>(ptr.2 as *const u16, v);
+            v = vld1q_lane_u16::<6>(ptr.3 as *const u16, v);
+            vreinterpretq_u8_u16(v)
+        } else {
+            let mut v = vdupq_n_u8(0);
+            v = vld1q_lane_u8::<0>(ptr.0, v);
+            v = vld1q_lane_u8::<4>(ptr.1, v);
+            v = vld1q_lane_u8::<8>(ptr.2, v);
+            v = vld1q_lane_u8::<12>(ptr.3, v);
+            v
+        }
+    }
+}
+
+/// Reverse of [load_u8_rows_x4]: narrows 4 rows of i32 with the same saturation as
+/// [store_u8_s32_x4] and writes `CN` bytes to each row.
+#[inline(always)]
+pub(crate) unsafe fn store_u8_rows_x4<const CN: usize>(
+    dst_ptr: (*mut u8, *mut u8, *mut u8, *mut u8),
+    regi: int32x4x4_t,
+) {
+    unsafe {
+        let j0 = vcombine_s16(vqmovn_s32(regi.0), vqmovn_s32(regi.1));
+        let j1 = vcombine_s16(vqmovn_s32(regi.2), vqmovn_s32(regi.3));
+        let v = vcombine_u8(
+            vqmovn_u16(vreinterpretq_u16_s16(j0)),
+            vqmovn_u16(vreinterpretq_u16_s16(j1)),
+        );
+        if CN == 4 {
+            let v = vreinterpretq_u32_u8(v);
+            vst1q_lane_u32::<0>(dst_ptr.0 as *mut u32, v);
+            vst1q_lane_u32::<1>(dst_ptr.1 as *mut u32, v);
+            vst1q_lane_u32::<2>(dst_ptr.2 as *mut u32, v);
+            vst1q_lane_u32::<3>(dst_ptr.3 as *mut u32, v);
+        } else if CN == 3 {
+            let v16 = vreinterpretq_u16_u8(v);
+            vst1q_lane_u16::<0>(dst_ptr.0 as *mut u16, v16);
+            vst1q_lane_u8::<2>(dst_ptr.0.add(2), v);
+            vst1q_lane_u16::<2>(dst_ptr.1 as *mut u16, v16);
+            vst1q_lane_u8::<6>(dst_ptr.1.add(2), v);
+            vst1q_lane_u16::<4>(dst_ptr.2 as *mut u16, v16);
+            vst1q_lane_u8::<10>(dst_ptr.2.add(2), v);
+            vst1q_lane_u16::<6>(dst_ptr.3 as *mut u16, v16);
+            vst1q_lane_u8::<14>(dst_ptr.3.add(2), v);
+        } else if CN == 2 {
+            let v16 = vreinterpretq_u16_u8(v);
+            vst1q_lane_u16::<0>(dst_ptr.0 as *mut u16, v16);
+            vst1q_lane_u16::<2>(dst_ptr.1 as *mut u16, v16);
+            vst1q_lane_u16::<4>(dst_ptr.2 as *mut u16, v16);
+            vst1q_lane_u16::<6>(dst_ptr.3 as *mut u16, v16);
+        } else {
+            vst1q_lane_u8::<0>(dst_ptr.0, v);
+            vst1q_lane_u8::<4>(dst_ptr.1, v);
+            vst1q_lane_u8::<8>(dst_ptr.2, v);
+            vst1q_lane_u8::<12>(dst_ptr.3, v);
+        }
+    }
+}
+
 #[inline(always)]
 pub unsafe fn store_u8_s32_x5<const CN: usize>(
     dst_ptr: (*mut u8, *mut u8, *mut u8, *mut u8, *mut u8),
