@@ -478,3 +478,65 @@ pub(crate) fn _mm_opt_fnmlsf_ps<const FMA: bool>(a: __m128, b: __m128, c: __m128
         }
     }
 }
+
+#[inline(always)]
+unsafe fn read_px_u32<const CN: usize>(ptr: *const u8) -> i32 {
+    unsafe {
+        if CN == 4 {
+            (ptr as *const u32).read_unaligned() as i32
+        } else if CN == 3 {
+            ((ptr as *const u16).read_unaligned() as u32 | ((ptr.add(2).read() as u32) << 16))
+                as i32
+        } else if CN == 2 {
+            (ptr as *const u16).read_unaligned() as i32
+        } else {
+            ptr.read() as i32
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn write_px_u32<const CN: usize>(ptr: *mut u8, v: u32) {
+    unsafe {
+        if CN == 4 {
+            (ptr as *mut u32).write_unaligned(v);
+        } else if CN == 3 {
+            (ptr as *mut u16).write_unaligned(v as u16);
+            ptr.add(2).write((v >> 16) as u8);
+        } else if CN == 2 {
+            (ptr as *mut u16).write_unaligned(v as u16);
+        } else {
+            ptr.write(v as u8);
+        }
+    }
+}
+
+/// Packs one pixel from each of 4 rows into a single vector, row `k` at bytes `k * 4..k * 4 + CN`,
+/// unused bytes are zero.
+#[inline(always)]
+pub(crate) unsafe fn load_u8_rows_x4<const CN: usize>(
+    ptr: (*const u8, *const u8, *const u8, *const u8),
+) -> __m128i {
+    unsafe {
+        _mm_set_epi32(
+            read_px_u32::<CN>(ptr.3),
+            read_px_u32::<CN>(ptr.2),
+            read_px_u32::<CN>(ptr.1),
+            read_px_u32::<CN>(ptr.0),
+        )
+    }
+}
+
+/// Reverse of [load_u8_rows_x4]: writes `CN` bytes of each 4-byte group to its row.
+#[inline(always)]
+pub(crate) unsafe fn store_u8_rows_x4<const CN: usize>(
+    dst_ptr: (*mut u8, *mut u8, *mut u8, *mut u8),
+    v: __m128i,
+) {
+    unsafe {
+        write_px_u32::<CN>(dst_ptr.0, _mm_cvtsi128_si32(v) as u32);
+        write_px_u32::<CN>(dst_ptr.1, _mm_extract_epi32::<1>(v) as u32);
+        write_px_u32::<CN>(dst_ptr.2, _mm_extract_epi32::<2>(v) as u32);
+        write_px_u32::<CN>(dst_ptr.3, _mm_extract_epi32::<3>(v) as u32);
+    }
+}

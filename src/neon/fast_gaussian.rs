@@ -27,7 +27,10 @@
 
 use crate::EdgeMode;
 use crate::edge_mode::clamp_edge;
-use crate::neon::{load_u8_s32_fast, store_u8_s32_x4, store_u8x8_m4, vmulq_s32_f32};
+use crate::neon::{
+    load_u8_rows_x4, load_u8_s32_fast, store_u8_rows_x4, store_u8_s32_x4, store_u8x8_m4,
+    vmulq_s32_f32,
+};
 use crate::unsafe_slice::UnsafeSlice;
 use crate::util::ScratchBuffer;
 use std::arch::aarch64::*;
@@ -57,6 +60,95 @@ pub(crate) fn fg_horizontal_pass_neon_u8<const CN: usize>(
         let v_weight = vdupq_n_f32((1f64 / (radius as f64 * radius as f64)) as f32);
 
         let mut yy = start;
+
+        // Narrow path: one pixel from each of 4 rows is packed into a single u8 vector,
+        // the ring keeps those raw bytes, `diffs` is i16 (at most 255 * radius in
+        // magnitude, so this holds for radius <= 128) and only `summs` is 32-bit.
+        // Bit-exact with the 32-bit loops below.
+        if radius <= 128 {
+            let ring = buffer.as_mut_ptr() as *mut u8;
+            let v_initial = vdupq_n_s32(initial_sum);
+            let start_x = 0 - 2 * radius_64;
+
+            while yy + 4 <= height.min(end) {
+                let mut diffs_lo = vdupq_n_u16(0);
+                let mut diffs_hi = vdupq_n_u16(0);
+
+                let mut summs0 = v_initial;
+                let mut summs1 = v_initial;
+                let mut summs2 = v_initial;
+                let mut summs3 = v_initial;
+
+                let current_y0 = ((yy as i64) * (stride as i64)) as usize;
+                let current_y1 = ((yy as i64 + 1) * (stride as i64)) as usize;
+                let current_y2 = ((yy as i64 + 2) * (stride as i64)) as usize;
+                let current_y3 = ((yy as i64 + 3) * (stride as i64)) as usize;
+
+                for x in start_x..width_wide {
+                    if x >= 0 {
+                        let current_px = x as usize * CN;
+
+                        let p0 = vcvtaq_s32_f32(vmulq_f32(vcvtq_f32_s32(summs0), v_weight));
+                        let p1 = vcvtaq_s32_f32(vmulq_f32(vcvtq_f32_s32(summs1), v_weight));
+                        let p2 = vcvtaq_s32_f32(vmulq_f32(vcvtq_f32_s32(summs2), v_weight));
+                        let p3 = vcvtaq_s32_f32(vmulq_f32(vcvtq_f32_s32(summs3), v_weight));
+
+                        store_u8_rows_x4::<CN>(
+                            (
+                                bytes.get_ptr(current_y0 + current_px),
+                                bytes.get_ptr(current_y1 + current_px),
+                                bytes.get_ptr(current_y2 + current_px),
+                                bytes.get_ptr(current_y3 + current_px),
+                            ),
+                            int32x4x4_t(p0, p1, p2, p3),
+                        );
+
+                        let d_stored = vld1q_u8(ring.add((x & 1023) as usize * 16));
+                        let a_stored = vld1q_u8(ring.add(((x - radius_64) & 1023) as usize * 16));
+
+                        diffs_lo = vsubq_u16(
+                            vaddw_u8(diffs_lo, vget_low_u8(a_stored)),
+                            vshll_n_u8::<1>(vget_low_u8(d_stored)),
+                        );
+                        diffs_hi = vsubq_u16(
+                            vaddw_high_u8(diffs_hi, a_stored),
+                            vshll_high_n_u8::<1>(d_stored),
+                        );
+                    } else if x + radius_64 >= 0 {
+                        let stored = vld1q_u8(ring.add((x & 1023) as usize * 16));
+                        diffs_lo = vsubq_u16(diffs_lo, vshll_n_u8::<1>(vget_low_u8(stored)));
+                        diffs_hi = vsubq_u16(diffs_hi, vshll_high_n_u8::<1>(stored));
+                    }
+
+                    let next_row_x = clamp_edge!(edge_mode, x + radius_64, 0, width_wide);
+                    let next_row_px = next_row_x * CN;
+
+                    let pixel_color = load_u8_rows_x4::<CN>((
+                        bytes.get_ptr(current_y0 + next_row_px),
+                        bytes.get_ptr(current_y1 + next_row_px),
+                        bytes.get_ptr(current_y2 + next_row_px),
+                        bytes.get_ptr(current_y3 + next_row_px),
+                    ));
+                    vst1q_u8(
+                        ring.add(((x + radius_64) & 1023) as usize * 16),
+                        pixel_color,
+                    );
+
+                    diffs_lo = vaddw_u8(diffs_lo, vget_low_u8(pixel_color));
+                    diffs_hi = vaddw_high_u8(diffs_hi, pixel_color);
+
+                    let s_lo = vreinterpretq_s16_u16(diffs_lo);
+                    let s_hi = vreinterpretq_s16_u16(diffs_hi);
+
+                    summs0 = vaddw_s16(summs0, vget_low_s16(s_lo));
+                    summs1 = vaddw_high_s16(summs1, s_lo);
+                    summs2 = vaddw_s16(summs2, vget_low_s16(s_hi));
+                    summs3 = vaddw_high_s16(summs3, s_hi);
+                }
+
+                yy += 4;
+            }
+        }
 
         while yy + 4 <= height.min(end) {
             let mut diffs0 = vdupq_n_s32(0);
@@ -264,6 +356,105 @@ pub(crate) fn fg_vertical_pass_neon_u8<const CN: usize>(
 
         let radius_64 = radius as i64;
         let v_weight = vdupq_n_f32((1f64 / (radius as f64 * radius as f64)) as f32);
+
+        // Narrow path: the vertical pass is channel-agnostic, so walk the row 16 bytes
+        // at a time. The ring keeps raw u8 pixels, `diffs` is i16 (at most 255 * radius
+        // in magnitude, so this holds for radius <= 128) and only `summs` is 32-bit.
+        // Bit-exact with the 32-bit loops below.
+        if radius <= 128 {
+            let mut cx = start as usize * CN;
+            let max_x = width.min(end) as usize * CN;
+
+            if cx + 16 <= max_x {
+                let ring = buffer.as_mut_ptr() as *mut u8;
+                let v_initial = vdupq_n_s32(initial_sum);
+                let start_y = 0 - 2 * radius_64;
+
+                while cx + 16 <= max_x {
+                    let mut diffs_lo = vdupq_n_u16(0);
+                    let mut diffs_hi = vdupq_n_u16(0);
+
+                    let mut summs0 = v_initial;
+                    let mut summs1 = v_initial;
+                    let mut summs2 = v_initial;
+                    let mut summs3 = v_initial;
+
+                    for y in start_y..height_wide {
+                        if y >= 0 {
+                            let current_y = (y * (stride as i64)) as usize;
+
+                            let p0 = vcvtaq_s32_f32(vmulq_f32(vcvtq_f32_s32(summs0), v_weight));
+                            let p1 = vcvtaq_s32_f32(vmulq_f32(vcvtq_f32_s32(summs1), v_weight));
+                            let p2 = vcvtaq_s32_f32(vmulq_f32(vcvtq_f32_s32(summs2), v_weight));
+                            let p3 = vcvtaq_s32_f32(vmulq_f32(vcvtq_f32_s32(summs3), v_weight));
+
+                            let j0 = vcombine_s16(vqmovn_s32(p0), vqmovn_s32(p1));
+                            let j1 = vcombine_s16(vqmovn_s32(p2), vqmovn_s32(p3));
+
+                            let values = vcombine_u8(
+                                vqmovn_u16(vreinterpretq_u16_s16(j0)),
+                                vqmovn_u16(vreinterpretq_u16_s16(j1)),
+                            );
+                            vst1q_u8(bytes.get_ptr(current_y + cx), values);
+
+                            let d_stored = vld1q_u8(ring.add((y & 1023) as usize * 16));
+                            let a_stored =
+                                vld1q_u8(ring.add(((y - radius_64) & 1023) as usize * 16));
+
+                            diffs_lo = vsubq_u16(
+                                vaddw_u8(diffs_lo, vget_low_u8(a_stored)),
+                                vshll_n_u8::<1>(vget_low_u8(d_stored)),
+                            );
+                            diffs_hi = vsubq_u16(
+                                vaddw_high_u8(diffs_hi, a_stored),
+                                vshll_high_n_u8::<1>(d_stored),
+                            );
+                        } else if y + radius_64 >= 0 {
+                            let stored = vld1q_u8(ring.add((y & 1023) as usize * 16));
+                            diffs_lo = vsubq_u16(diffs_lo, vshll_n_u8::<1>(vget_low_u8(stored)));
+                            diffs_hi = vsubq_u16(diffs_hi, vshll_high_n_u8::<1>(stored));
+                        }
+
+                        let next_row_y = clamp_edge!(edge_mode, y + radius_64, 0, height_wide)
+                            * (stride as usize);
+
+                        let pixel_color = vld1q_u8(bytes.get_ptr(next_row_y + cx));
+                        vst1q_u8(
+                            ring.add(((y + radius_64) & 1023) as usize * 16),
+                            pixel_color,
+                        );
+
+                        diffs_lo = vaddw_u8(diffs_lo, vget_low_u8(pixel_color));
+                        diffs_hi = vaddw_high_u8(diffs_hi, pixel_color);
+
+                        let s_lo = vreinterpretq_s16_u16(diffs_lo);
+                        let s_hi = vreinterpretq_s16_u16(diffs_hi);
+
+                        summs0 = vaddw_s16(summs0, vget_low_s16(s_lo));
+                        summs1 = vaddw_high_s16(summs1, s_lo);
+                        summs2 = vaddw_s16(summs2, vget_low_s16(s_hi));
+                        summs3 = vaddw_high_s16(summs3, s_hi);
+                    }
+
+                    cx += 16;
+                }
+
+                // fewer than 16 bytes left: finish them as single-channel columns
+                if cx < max_x {
+                    fg_vertical_pass_neon_u8::<1>(
+                        bytes,
+                        stride,
+                        width * CN as u32,
+                        height,
+                        radius,
+                        cx as u32,
+                        max_x as u32,
+                        edge_mode,
+                    );
+                }
+                return;
+            }
+        }
 
         let mut xx = start;
 
