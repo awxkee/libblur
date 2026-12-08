@@ -117,7 +117,7 @@ fn init_histogram<const CN: usize>(
     }
 }
 
-fn median_filter(x: [i32; 256], n: i32) -> u8 {
+fn median_filter(x: &[i32; 256], n: i32) -> u8 {
     let mut remaining = n / 2 + 1;
 
     // Coarse pass: sum groups of 16 bins to find which group contains median
@@ -161,6 +161,247 @@ fn median_filter(x: [i32; 256], n: i32) -> u8 {
         i += 1;
     }
     i as u8
+}
+
+/// 16 histogram bins: either the coarse level (one bin per 16 intensities)
+/// or one fine segment (the 16 intensities of a single coarse bin).
+type CtBins = [u16; 16];
+
+/// Kernel area must fit `u16`: `(2 * 127 + 1)^2 = 65025`.
+const CT_MAX_RADIUS: usize = 127;
+
+/// Output columns handled per pass. Each source column carries 17 [CtBins] (544 bytes),
+/// so the stripe bounds the working set to roughly 300 KB regardless of image width.
+const CT_STRIPE: usize = 512;
+
+#[inline(always)]
+fn ct_add(a: &mut CtBins, b: &CtBins) {
+    for (x, y) in a.iter_mut().zip(b) {
+        *x = x.wrapping_add(*y);
+    }
+}
+
+#[inline(always)]
+fn ct_sub(a: &mut CtBins, b: &CtBins) {
+    for (x, y) in a.iter_mut().zip(b) {
+        *x = x.wrapping_sub(*y);
+    }
+}
+
+/// Adds `d` (1 or `u16::MAX` as -1) for value `v` to the histogram of column `x`.
+///
+/// `fine` is laid out `[coarse bin][column]`, so the columns of one coarse bin are contiguous.
+#[inline(always)]
+fn ct_bump(coarse: &mut [CtBins], fine: &mut [CtBins], columns: usize, x: usize, v: u8, d: u16) {
+    let (hi, lo) = ((v >> 4) as usize, (v & 15) as usize);
+    coarse[x][hi] = coarse[x][hi].wrapping_add(d);
+    let f = &mut fine[hi * columns + x][lo];
+    *f = f.wrapping_add(d);
+}
+
+/// Median in constant time per pixel regardless of the radius.
+///
+/// S. Perreault, P. Hébert, "Median Filtering in Constant Time", 2007: one histogram per image
+/// column, the kernel histogram is the sum of `2r + 1` of them, and a two-level (16 coarse,
+/// 16x16 fine) layout so only the fine segment holding the median is brought up to date.
+///
+/// Produces exactly what the sliding histogram below does: the window is truncated at the image
+/// borders and the result is the first intensity whose cumulative count reaches `n / 2 + 1`.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn median_blur_constant_time<const CN: usize>(
+    src: &[u8],
+    src_stride: usize,
+    unsafe_dst: &UnsafeSlice<u8>,
+    dst_stride: usize,
+    width: usize,
+    height: usize,
+    radius: usize,
+    start_y: usize,
+    end_y: usize,
+) {
+    if width == 0 || start_y >= end_y {
+        return;
+    }
+    let stripe = CT_STRIPE.min(width);
+    let max_columns = (stripe + 2 * radius).min(width);
+    let mut coarse = vec![[0u16; 16]; max_columns];
+    let mut fine = vec![[0u16; 16]; max_columns * 16];
+
+    let mut x0 = 0usize;
+    while x0 < width {
+        let x1 = (x0 + stripe).min(width);
+        // Source columns this stripe reads.
+        let s0 = x0.saturating_sub(radius);
+        let columns = (x1 + radius).min(width) - s0;
+        for c in 0..CN {
+            median_ct_stripe::<CN>(
+                src,
+                src_stride,
+                unsafe_dst,
+                dst_stride,
+                width,
+                height,
+                radius,
+                start_y,
+                end_y,
+                c,
+                s0,
+                x0,
+                x1,
+                &mut coarse[..columns],
+                &mut fine[..columns * 16],
+            );
+        }
+        x0 = x1;
+    }
+}
+
+// Kept out of line on purpose: inlined into the dispatcher.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn median_ct_stripe<const CN: usize>(
+    src: &[u8],
+    src_stride: usize,
+    unsafe_dst: &UnsafeSlice<u8>,
+    dst_stride: usize,
+    width: usize,
+    height: usize,
+    radius: usize,
+    start_y: usize,
+    end_y: usize,
+    c: usize,
+    s0: usize,
+    x0: usize,
+    x1: usize,
+    coarse: &mut [CtBins],
+    fine: &mut [CtBins],
+) {
+    let columns = coarse.len();
+    let kernel = 2 * radius + 1;
+    coarse.fill([0; 16]);
+    fine.fill([0; 16]);
+
+    let row = |y: usize| {
+        let start = y * src_stride + s0 * CN;
+        &src[start..start + columns * CN]
+    };
+
+    // Column histograms hold rows [y - r, y + r]; before the first row they are one step behind.
+    for y in start_y.saturating_sub(radius + 1)..(start_y + radius).min(height) {
+        for (x, px) in row(y).as_chunks::<CN>().0.iter().enumerate() {
+            ct_bump(coarse, fine, columns, x, px[c], 1);
+        }
+    }
+
+    for y in start_y..end_y {
+        // Slide every column histogram down by one row.
+        match (y + radius < height, y > radius) {
+            (true, true) => {
+                let (incoming, outgoing) = (row(y + radius), row(y - radius - 1));
+                for (x, (a, b)) in incoming
+                    .as_chunks::<CN>()
+                    .0
+                    .iter()
+                    .zip(outgoing.as_chunks::<CN>().0)
+                    .enumerate()
+                {
+                    if a[c] != b[c] {
+                        ct_bump(coarse, fine, columns, x, a[c], 1);
+                        ct_bump(coarse, fine, columns, x, b[c], u16::MAX);
+                    }
+                }
+            }
+            (true, false) => {
+                for (x, px) in row(y + radius).as_chunks::<CN>().0.iter().enumerate() {
+                    ct_bump(coarse, fine, columns, x, px[c], 1);
+                }
+            }
+            (false, true) => {
+                for (x, px) in row(y - radius - 1).as_chunks::<CN>().0.iter().enumerate() {
+                    ct_bump(coarse, fine, columns, x, px[c], u16::MAX);
+                }
+            }
+            (false, false) => {}
+        }
+
+        let rows_in_window = (y + radius).min(height - 1) - y.saturating_sub(radius) + 1;
+        let dst_offset = y * dst_stride + c;
+
+        // Kernel histogram. Columns are indexed locally: `lx = x - s0`.
+        let mut kernel_coarse = [0u16; 16];
+        let mut kernel_fine = [[0u16; 16]; 16];
+        // `kernel_fine[k]` covers local columns `[fine_end[k] - kernel, fine_end[k])`.
+        let mut fine_end = [0usize; 16];
+
+        let l0 = x0 - s0;
+        for column in coarse[l0.saturating_sub(radius)..(l0 + radius).min(columns)].iter() {
+            ct_add(&mut kernel_coarse, column);
+        }
+
+        for x in x0..x1 {
+            let lx = x - s0;
+            if lx + radius < columns {
+                ct_add(&mut kernel_coarse, &coarse[lx + radius]);
+            }
+            if x > x0 && lx > radius {
+                ct_sub(&mut kernel_coarse, &coarse[lx - radius - 1]);
+            }
+            let columns_in_window = (x + radius).min(width - 1) - x.saturating_sub(radius) + 1;
+            let rank = (rows_in_window * columns_in_window / 2 + 1) as u16;
+
+            // Coarse level: which 16-intensity segment holds the median.
+            let mut below = 0u16;
+            let mut k = 15usize;
+            for (j, &count) in kernel_coarse.iter().enumerate() {
+                let sum = below + count;
+                if sum >= rank {
+                    k = j;
+                    break;
+                }
+                below = sum;
+            }
+            let rank_in_segment = rank - below;
+
+            // Bring that fine segment up to this column: step it if it is close behind,
+            // rebuild it from the column histograms otherwise.
+            let end = lx + radius + 1;
+            let segment = &mut kernel_fine[k];
+            let segment_columns = &fine[k * columns..(k + 1) * columns];
+            let behind = end - fine_end[k];
+            if fine_end[k] == 0 || 2 * behind >= kernel {
+                *segment = [0; 16];
+                for column in &segment_columns[lx.saturating_sub(radius)..end.min(columns)] {
+                    ct_add(segment, column);
+                }
+            } else {
+                for i in fine_end[k]..end {
+                    if i < columns {
+                        ct_add(segment, &segment_columns[i]);
+                    }
+                    if i >= kernel {
+                        ct_sub(segment, &segment_columns[i - kernel]);
+                    }
+                }
+            }
+            fine_end[k] = end;
+
+            let mut sum = 0u16;
+            let mut b = 15usize;
+            for (j, &count) in segment.iter().enumerate() {
+                sum += count;
+                if sum >= rank_in_segment {
+                    b = j;
+                    break;
+                }
+            }
+            // SAFETY: rows [start_y, end_y) belong to this thread only, and the layout
+            // was checked by the caller.
+            unsafe {
+                unsafe_dst.write(dst_offset + x * CN, (k * 16 + b) as u8);
+            }
+        }
+    }
 }
 
 fn median_blur_impl<const CN: usize>(
@@ -247,6 +488,19 @@ fn median_blur_impl_exec<const CN: usize>(
     start_y: u32,
     end_y: u32,
 ) {
+    if radius as usize <= CT_MAX_RADIUS {
+        return median_blur_constant_time::<CN>(
+            src,
+            src_stride as usize,
+            unsafe_dst,
+            dst_stride as usize,
+            width as usize,
+            height as usize,
+            radius as usize,
+            start_y as usize,
+            end_y as usize,
+        );
+    }
     for y in start_y..end_y {
         let mut histogram = MedianHistogram {
             rgba: [[0; 256]; 4],
@@ -302,7 +556,7 @@ fn push_hist<const CN: usize>(
             for i in 0..CN {
                 unsafe_dst.write(
                     bytes_offset + i,
-                    median_filter(histogram.rgba[i], histogram.n),
+                    median_filter(&histogram.rgba[i], histogram.n),
                 );
             }
         }
@@ -321,7 +575,7 @@ fn push_hist<const CN: usize>(
 ///
 /// This performs a median kernel filter on the image producing edge preserving blur result.
 /// Preferred if you need to save edges.
-/// O(R) complexity.
+/// O(1) complexity per pixel for radius up to 127, O(R) above.
 ///
 /// # Arguments
 ///
@@ -479,6 +733,99 @@ mod tests {
                             cn.channels()
                         );
                     }
+                }
+            }
+        }
+    }
+
+    fn pseudo_random(len: usize, seed: u32) -> Vec<u8> {
+        let mut state = seed;
+        (0..len)
+            .map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                (state >> 24) as u8
+            })
+            .collect()
+    }
+
+    /// Window truncated at the borders, first value whose rank reaches `n / 2 + 1`.
+    fn truncated_reference(src: &[u8], w: usize, h: usize, n: usize, r: usize) -> Vec<u8> {
+        let mut dst = vec![0u8; src.len()];
+        let mut window = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                for c in 0..n {
+                    window.clear();
+                    for sy in y.saturating_sub(r)..=(y + r).min(h - 1) {
+                        for sx in x.saturating_sub(r)..=(x + r).min(w - 1) {
+                            window.push(src[(sy * w + sx) * n + c]);
+                        }
+                    }
+                    window.sort_unstable();
+                    dst[(y * w + x) * n + c] = window[window.len() / 2];
+                }
+            }
+        }
+        dst
+    }
+
+    /// Radii above 3 always take the histogram paths, whatever the platform.
+    #[test]
+    fn median_histogram_matches_truncated_reference() {
+        for radius in [4u32, 5, 7, 10, 21, 127, 128] {
+            for (width, height) in [(1u32, 1u32), (1, 9), (9, 1), (7, 5), (33, 17), (45, 26)] {
+                for cn in CHANNELS {
+                    let n = cn.channels();
+                    for flat in [false, true] {
+                        let mut src = pseudo_random((width * height) as usize * n, width + radius);
+                        if flat {
+                            // Few distinct values: medians sit on segment boundaries.
+                            src.iter_mut().for_each(|v| *v = 120 + (*v >> 5));
+                        }
+                        let dst = run(&src, width, height, cn, radius);
+                        let expected = truncated_reference(
+                            &src,
+                            width as usize,
+                            height as usize,
+                            n,
+                            radius as usize,
+                        );
+                        assert_eq!(
+                            dst, expected,
+                            "{width}x{height} cn={n} radius={radius} flat={flat}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Wider than one stripe, and split between threads at arbitrary rows.
+    #[test]
+    fn median_histogram_stripes_and_threads() {
+        let (width, height) = (CT_STRIPE as u32 * 2 + 37, 23u32);
+        for cn in [FastBlurChannels::Plane, FastBlurChannels::Channels3] {
+            let n = cn.channels();
+            let src = pseudo_random((width * height) as usize * n, 77);
+            for radius in [4u32, 9, 30] {
+                let expected =
+                    truncated_reference(&src, width as usize, height as usize, n, radius as usize);
+                assert_eq!(
+                    run(&src, width, height, cn, radius),
+                    expected,
+                    "radius={radius}"
+                );
+                for threads in [2usize, 3, 5] {
+                    let img = BlurImage::borrow(&src, width, height, cn);
+                    let mut dst = BlurImageMut::alloc(width, height, cn);
+                    let policy =
+                        ThreadingPolicy::Fixed(std::num::NonZeroUsize::new(threads).unwrap());
+                    median_blur(&img, &mut dst, radius, policy).unwrap();
+                    assert_eq!(
+                        dst.data.borrow().to_vec(),
+                        expected,
+                        "radius={radius} threads={threads}"
+                    );
                 }
             }
         }
