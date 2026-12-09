@@ -149,7 +149,8 @@ fn filter_column_avx_u8_i32_impl(
             cx += 4;
         }
 
-        let coeff = *v_prepared.get_unchecked(0);
+        // every weight is packed as two copies of its low 16 bits
+        let coeff = *v_prepared.get_unchecked(0) as i16 as i32;
 
         for x in cx..image_width {
             let v_src = arena_src.get_unchecked(0).get_unchecked(x..);
@@ -157,7 +158,7 @@ fn filter_column_avx_u8_i32_impl(
             let mut k0 = ((*v_src.get_unchecked(0)) as i32).mul(coeff);
 
             for i in 1..length {
-                let coeff = *v_prepared.get_unchecked(i);
+                let coeff = *v_prepared.get_unchecked(i) as i16 as i32;
                 k0 = ((*arena_src.get_unchecked(i).get_unchecked(x)) as i32)
                     .mul(coeff)
                     .add(k0);

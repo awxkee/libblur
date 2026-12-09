@@ -32,10 +32,9 @@
 //! cannot name (2, 5, 6, ...) tags the image `Plane` and sets the stride.
 
 use libblur::{
-    BlurImage, BlurImageMut, BufferStore, EdgeMode, EdgeMode2D,
-    FastBlurChannels, Scalar, ThreadingPolicy, filter_1d_approx,
-    filter_1d_complex, filter_1d_complex_fixed_point, filter_1d_exact,
-    gaussian_kernel_1d,
+    BlurImage, BlurImageMut, BufferStore, EdgeMode, EdgeMode2D, FastBlurChannels, Scalar,
+    ThreadingPolicy, filter_1d_approx, filter_1d_complex, filter_1d_complex_fixed_point,
+    filter_1d_exact, gaussian_kernel_1d,
 };
 use num_complex::Complex;
 use std::num::NonZeroUsize;
@@ -55,11 +54,7 @@ const THREADINGS: [ThreadingPolicy; 2] = [
 /// `source` tagged `Plane` with an `N`-channel stride.
 macro_rules! filter {
     ($name:ident, $t:ty, |$i:ident, $d:ident, $k:ident, $c:ident, $p:ident| $call:expr) => {
-        fn $name<const N: usize>(
-            source: &[$t],
-            $k: &[f32],
-            $p: ThreadingPolicy,
-        ) -> Vec<$t> {
+        fn $name<const N: usize>(source: &[$t], $k: &[f32], $p: ThreadingPolicy) -> Vec<$t> {
             let stride = WIDTH * N as u32;
             let $i = BlurImage {
                 data: std::borrow::Cow::Borrowed(source),
@@ -76,8 +71,7 @@ macro_rules! filter {
                 stride,
                 channels: FastBlurChannels::Plane,
             };
-            let $c: Vec<Complex<f32>> =
-                $k.iter().map(|&w| Complex::new(w, 0.0)).collect();
+            let $c: Vec<Complex<f32>> = $k.iter().map(|&w| Complex::new(w, 0.0)).collect();
             let _ = &$c;
             $call.unwrap();
             target
@@ -92,15 +86,7 @@ fn edges() -> EdgeMode2D {
 filter!(
     exact_f32,
     f32,
-    |i, d, k, c, p| filter_1d_exact::<f32, f32, N>(
-        &i,
-        &mut d,
-        k,
-        k,
-        edges(),
-        Scalar::default(),
-        p
-    )
+    |i, d, k, c, p| filter_1d_exact::<f32, f32, N>(&i, &mut d, k, k, edges(), Scalar::default(), p)
 );
 filter!(complex_f32, f32, |i, d, k, c, p| filter_1d_complex::<
     f32,
@@ -118,15 +104,7 @@ filter!(complex_f32, f32, |i, d, k, c, p| filter_1d_complex::<
 filter!(
     exact_u16,
     u16,
-    |i, d, k, c, p| filter_1d_exact::<u16, f32, N>(
-        &i,
-        &mut d,
-        k,
-        k,
-        edges(),
-        Scalar::default(),
-        p
-    )
+    |i, d, k, c, p| filter_1d_exact::<u16, f32, N>(&i, &mut d, k, k, edges(), Scalar::default(), p)
 );
 filter!(approx_u16, u16, |i, d, k, c, p| filter_1d_approx::<
     u16,
@@ -203,8 +181,7 @@ fn exact_matches_planes<const N: usize>() {
         for threading in THREADINGS {
             let interleaved = exact_f32::<N>(&source, &kernel, threading);
             for channel in 0..N {
-                let plane: Vec<f32> =
-                    source.iter().skip(channel).step_by(N).copied().collect();
+                let plane: Vec<f32> = source.iter().skip(channel).step_by(N).copied().collect();
                 let expected = exact_f32::<1>(&plane, &kernel, threading);
                 let actual: Vec<f32> = interleaved
                     .iter()

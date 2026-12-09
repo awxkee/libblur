@@ -106,8 +106,8 @@ pub(crate) const fn v512_shuffle(z: u32, y: u32, x: u32, w: u32) -> i32 {
 #[inline(always)]
 pub(crate) fn _mm256_mul_epi8_by_epi16_x4(input: __m256i, weight: __m256i) -> (__m256i, __m256i) {
     unsafe {
-        let j0 = _mm256_unpacklo_epi8(input, input);
-        let j1 = _mm256_unpackhi_epi8(input, input);
+        let j0 = _mm256_unpacklo_epi8(_mm256_setzero_si256(), input);
+        let j1 = _mm256_unpackhi_epi8(_mm256_setzero_si256(), input);
 
         (
             _mm256_mulhrs_epi16(_mm256_srli_epi16::<2>(j0), weight),
@@ -119,8 +119,8 @@ pub(crate) fn _mm256_mul_epi8_by_epi16_x4(input: __m256i, weight: __m256i) -> (_
 #[inline(always)]
 pub(crate) fn _mm512_mul_epi8_by_epi16_x4(input: __m512i, weight: __m512i) -> (__m512i, __m512i) {
     unsafe {
-        let j0 = _mm512_unpacklo_epi8(input, input);
-        let j1 = _mm512_unpackhi_epi8(input, input);
+        let j0 = _mm512_unpacklo_epi8(_mm512_setzero_si512(), input);
+        let j1 = _mm512_unpackhi_epi8(_mm512_setzero_si512(), input);
 
         (
             _mm512_mulhrs_epi16(_mm512_srli_epi16::<2>(j0), weight),

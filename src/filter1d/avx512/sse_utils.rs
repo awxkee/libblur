@@ -35,8 +35,8 @@ use std::arch::x86_64::*;
 #[inline(always)]
 pub(crate) fn _mm_mul_epi8_by_epi16_x4(input: __m128i, weight: __m128i) -> (__m128i, __m128i) {
     unsafe {
-        let k0 = _mm_unpacklo_epi8(input, input);
-        let k1 = _mm_unpackhi_epi8(input, input);
+        let k0 = _mm_unpacklo_epi8(_mm_setzero_si128(), input);
+        let k1 = _mm_unpackhi_epi8(_mm_setzero_si128(), input);
 
         (
             _mm_mulhrs_epi16(_mm_srli_epi16::<2>(k0), weight),
@@ -104,8 +104,8 @@ pub(crate) fn _mm_mul_epi16_by_ps_x2<const FMA: bool>(
 #[inline(always)]
 pub(crate) fn _mm_mull_epi8_by_epi16_x4(input: __m128i, weight: __m128i) -> (__m128i, __m128i) {
     unsafe {
-        let k0 = _mm_unpacklo_epi8(input, input);
-        let k1 = _mm_unpackhi_epi8(input, input);
+        let k0 = _mm_unpacklo_epi8(_mm_setzero_si128(), input);
+        let k1 = _mm_unpackhi_epi8(_mm_setzero_si128(), input);
 
         (
             _mm_mulhrs_epi16(_mm_srli_epi16::<2>(k0), weight),
@@ -117,7 +117,7 @@ pub(crate) fn _mm_mull_epi8_by_epi16_x4(input: __m128i, weight: __m128i) -> (__m
 #[inline(always)]
 pub(crate) fn _mm_mull_epi8_by_epi16_x2(input: __m128i, weight: __m128i) -> __m128i {
     unsafe {
-        let lo_16 = _mm_unpacklo_epi8(input, input);
+        let lo_16 = _mm_unpacklo_epi8(_mm_setzero_si128(), input);
 
         _mm_mulhrs_epi16(_mm_srli_epi16::<2>(lo_16), weight)
     }
@@ -153,7 +153,7 @@ pub(crate) fn _mm_mul_epi16_by_ps<const FMA: bool>(input: __m128i, weight: __m12
 #[inline(always)]
 pub(crate) fn _mm_mul_epi8_by_epi16_x2(input: __m128i, weight: __m128i) -> __m128i {
     unsafe {
-        let lo_16 = _mm_unpacklo_epi8(input, input);
+        let lo_16 = _mm_unpacklo_epi8(_mm_setzero_si128(), input);
         _mm_mulhrs_epi16(_mm_srli_epi16::<2>(lo_16), weight)
     }
 }
@@ -205,8 +205,8 @@ pub(crate) fn _mm_mull_add_epi8_by_epi16_x4(
     weight: __m128i,
 ) -> (__m128i, __m128i) {
     unsafe {
-        let k0 = _mm_unpacklo_epi8(input, input);
-        let k1 = _mm_unpackhi_epi8(input, input);
+        let k0 = _mm_unpacklo_epi8(_mm_setzero_si128(), input);
+        let k1 = _mm_unpackhi_epi8(_mm_setzero_si128(), input);
 
         let j0 = _mm_mulhrs_epi16(_mm_srli_epi16::<2>(k0), weight);
         let j1 = _mm_mulhrs_epi16(_mm_srli_epi16::<2>(k1), weight);
@@ -224,7 +224,7 @@ pub(crate) fn _mm_mull_add_epi8_by_epi16_x2(
     weight: __m128i,
 ) -> __m128i {
     unsafe {
-        let lo_16 = _mm_unpacklo_epi8(input, input);
+        let lo_16 = _mm_unpacklo_epi8(_mm_setzero_si128(), input);
 
         _mm_add_epi16(
             accumulator,
@@ -479,8 +479,8 @@ pub(crate) fn _mm_mul_add_epi8_by_epi16_x4(
     weight: __m128i,
 ) -> (__m128i, __m128i) {
     unsafe {
-        let k0 = _mm_unpacklo_epi8(input, input);
-        let k1 = _mm_unpackhi_epi8(input, input);
+        let k0 = _mm_unpacklo_epi8(_mm_setzero_si128(), input);
+        let k1 = _mm_unpackhi_epi8(_mm_setzero_si128(), input);
 
         let j0 = _mm_mulhrs_epi16(_mm_srli_epi16::<2>(k0), weight);
         let j1 = _mm_mulhrs_epi16(_mm_srli_epi16::<2>(k1), weight);
@@ -551,7 +551,7 @@ pub(crate) fn _mm_mul_add_epi8_by_epi16_x2(
     weight: __m128i,
 ) -> __m128i {
     unsafe {
-        let lo_16 = _mm_unpacklo_epi8(input, input);
+        let lo_16 = _mm_unpacklo_epi8(_mm_setzero_si128(), input);
 
         _mm_add_epi16(
             _mm_mulhrs_epi16(_mm_srli_epi16::<2>(lo_16), weight),

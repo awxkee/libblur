@@ -229,7 +229,7 @@ impl ExecutionUnit {
                     let coeff = *scanned_kernel.get_unchecked(i);
                     k0 = mlaf(
                         k0,
-                        (*arena_src.get_unchecked(i).get_unchecked(cx)) as f32,
+                        (*arena_src.get_unchecked(i).get_unchecked(x)) as f32,
                         coeff,
                     );
                 }

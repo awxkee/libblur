@@ -204,7 +204,7 @@ pub(crate) fn filter_column_symm_neon_uq15_u16(
             }
 
             let dst_ptr0 = dst.get_unchecked_mut(cx..).as_mut_ptr();
-            vst1_u16(dst_ptr0, vqshrn_n_u32::<15>(k0));
+            vst1_u16(dst_ptr0, vqrshrn_n_u32::<15>(k0));
             cx += 4;
         }
 

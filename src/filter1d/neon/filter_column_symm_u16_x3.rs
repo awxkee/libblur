@@ -290,7 +290,7 @@ pub(crate) fn filter_symm_column_neon_u16_f32_x3(
             cx += 4;
         }
 
-        for x in cx..dst_stride {
+        for x in cx..image_width {
             let mut k0 = (*ref0.get_unchecked(x) as f32).mul(coeff);
             let mut k1 = (*ref1.get_unchecked(x) as f32).mul(coeff);
             let mut k2 = (*ref2.get_unchecked(x) as f32).mul(coeff);
