@@ -73,8 +73,8 @@ pub(crate) fn _mm256_mul_epi16_by_ps_x2(input: __m256i, weight: __m256) -> (__m2
 #[inline(always)]
 pub(crate) fn _mm256_mul_epi8_by_epi16_x4(input: __m256i, weight: __m256i) -> (__m256i, __m256i) {
     unsafe {
-        let j0 = _mm256_unpacklo_epi8(input, input);
-        let j1 = _mm256_unpackhi_epi8(input, input);
+        let j0 = _mm256_unpacklo_epi8(_mm256_setzero_si256(), input);
+        let j1 = _mm256_unpackhi_epi8(_mm256_setzero_si256(), input);
 
         (
             _mm256_mulhrs_epi16(_mm256_srli_epi16::<2>(j0), weight),
@@ -102,8 +102,8 @@ pub(crate) fn _mm256_mul_add_epi8_by_epi16_x4(
     weight: __m256i,
 ) -> (__m256i, __m256i) {
     unsafe {
-        let j0 = _mm256_unpacklo_epi8(input, input);
-        let j1 = _mm256_unpackhi_epi8(input, input);
+        let j0 = _mm256_unpacklo_epi8(_mm256_setzero_si256(), input);
+        let j1 = _mm256_unpackhi_epi8(_mm256_setzero_si256(), input);
 
         let vj0 = _mm256_mulhrs_epi16(_mm256_srli_epi16::<2>(j0), weight);
         let vj1 = _mm256_mulhrs_epi16(_mm256_srli_epi16::<2>(j1), weight);
@@ -163,6 +163,19 @@ pub(crate) fn _mm256_mul_add_symm_epu16_by_epu16_x4(
             _mm256_add_epi32(accumulator.0, vj0),
             _mm256_add_epi32(accumulator.1, vj1),
         )
+    }
+}
+
+/// Interleaves `a` and `b` lane by lane: `(a0, b0, .., a3, b3)` and `(a4, b4, .., a7, b7)`.
+#[inline(always)]
+pub(crate) fn v_interleave_ps(a: __m256, b: __m256) -> (__m256, __m256) {
+    unsafe {
+        let xy_l = _mm256_unpacklo_ps(a, b);
+        let xy_h = _mm256_unpackhi_ps(a, b);
+
+        let xy0 = _mm256_permute2f128_ps::<0x20>(xy_l, xy_h);
+        let xy1 = _mm256_permute2f128_ps::<0x31>(xy_l, xy_h);
+        (xy0, xy1)
     }
 }
 

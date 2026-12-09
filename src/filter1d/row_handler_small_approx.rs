@@ -185,14 +185,15 @@ impl BuildRowHandlerBInter<u8, i32> for u8 {
         #[cfg(all(target_arch = "aarch64", feature = "neon"))]
         {
             use crate::filter1d::filter_1d_column_handler_approx::make_uq07_weights;
-            if kernel.len() == 3 && _all_positive {
+            // the 3 and 5 tap handlers are written for at most 4 channels
+            if kernel.len() == 3 && _all_positive && N <= 4 {
                 use crate::filter1d::neon::filter_row_symm_neon_binter_u8_uq0_7_k3;
                 return wrap_binter(
                     filter_row_symm_neon_binter_u8_uq0_7_k3::<N>,
                     make_uq07_weights(kernel),
                 );
             }
-            if kernel.len() == 5 && _all_positive {
+            if kernel.len() == 5 && _all_positive && N <= 4 {
                 use crate::filter1d::neon::filter_row_symm_neon_binter_u8_uq0_7_x5;
                 return wrap_binter(
                     filter_row_symm_neon_binter_u8_uq0_7_x5::<N>,

@@ -140,16 +140,10 @@ unsafe fn filter_sse_column_complex_u8_i32_impl(
             k2 = _mm_srai_epi32::<15>(k2);
             k3 = _mm_srai_epi32::<15>(k3);
 
-            // `shuf_table` gathers the real parts into the low 8 bytes. Its high
-            // 8 bytes repeat them (`pshufb` reads only the low 4 index bits), so
-            // join the low halves before narrowing.
-            let packed = _mm_packus_epi16(
-                _mm_unpacklo_epi64(
-                    _mm_shuffle_epi8(_mm_packus_epi32(k0, k1), shuf_table),
-                    _mm_shuffle_epi8(_mm_packus_epi32(k2, k3), shuf_table),
-                ),
-                _mm_setzero_si128(),
-            );
+            // each shuffle leaves its four real parts in the low half
+            let lo = _mm_shuffle_epi8(_mm_packus_epi32(k0, k1), shuf_table);
+            let hi = _mm_shuffle_epi8(_mm_packus_epi32(k2, k3), shuf_table);
+            let packed = _mm_packus_epi16(_mm_unpacklo_epi64(lo, hi), _mm_setzero_si128());
             _mm_storeu_si64(dst.get_unchecked_mut(cx..).as_mut_ptr().cast(), packed);
             cx += 8;
         }

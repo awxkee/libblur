@@ -153,7 +153,6 @@ pub(crate) fn filter_row_neon_u8_i32_app<const N: usize>(
 
             for i in 1..length {
                 let coeff = *scanned_kernel.get_unchecked(i);
-                let rollback = length - i - 1;
 
                 k0 += *shifted_src.get_unchecked(i * N) as i32 * coeff;
 
@@ -161,7 +160,7 @@ pub(crate) fn filter_row_neon_u8_i32_app<const N: usize>(
 
                 k2 += *shifted_src.get_unchecked(i * N + 2) as i32 * coeff;
 
-                k3 += *shifted_src.get_unchecked(rollback * N + 3) as i32 * coeff;
+                k3 += *shifted_src.get_unchecked(i * N + 3) as i32 * coeff;
             }
 
             *dst.get_unchecked_mut(cx) = k0.to_approx_();

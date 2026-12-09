@@ -161,9 +161,9 @@ fn executor_unit<const N: usize>(
                 xvst1q_u8_x3(
                     dst_ptr0,
                     uint8x16x3_t(
-                        vcombine_u8(vqshrn_n_u16::<7>(k0), vqshrn_n_u16::<7>(k1)),
-                        vcombine_u8(vqshrn_n_u16::<7>(k2), vqshrn_n_u16::<7>(k3)),
-                        vcombine_u8(vqshrn_n_u16::<7>(k4), vqshrn_n_u16::<7>(k5)),
+                        vcombine_u8(vqrshrn_n_u16::<7>(k0), vqrshrn_n_u16::<7>(k1)),
+                        vcombine_u8(vqrshrn_n_u16::<7>(k2), vqrshrn_n_u16::<7>(k3)),
+                        vcombine_u8(vqrshrn_n_u16::<7>(k4), vqrshrn_n_u16::<7>(k5)),
                     ),
                 );
                 m_cx += 48;
@@ -204,8 +204,8 @@ fn executor_unit<const N: usize>(
                 xvst1q_u8_x2(
                     dst_ptr0,
                     uint8x16x2_t(
-                        vcombine_u8(vqshrn_n_u16::<7>(k0), vqshrn_n_u16::<7>(k1)),
-                        vcombine_u8(vqshrn_n_u16::<7>(k2), vqshrn_n_u16::<7>(k3)),
+                        vcombine_u8(vqrshrn_n_u16::<7>(k0), vqrshrn_n_u16::<7>(k1)),
+                        vcombine_u8(vqrshrn_n_u16::<7>(k2), vqrshrn_n_u16::<7>(k3)),
                     ),
                 );
                 m_cx += 32;
@@ -235,7 +235,7 @@ fn executor_unit<const N: usize>(
                 let dst_ptr0 = dst.get_unchecked_mut(m_cx..).as_mut_ptr();
                 vst1q_u8(
                     dst_ptr0,
-                    vcombine_u8(vqshrn_n_u16::<7>(k0), vqshrn_n_u16::<7>(k1)),
+                    vcombine_u8(vqrshrn_n_u16::<7>(k0), vqrshrn_n_u16::<7>(k1)),
                 );
                 m_cx += 16;
             }
@@ -256,7 +256,7 @@ fn executor_unit<const N: usize>(
                 }
 
                 let dst_ptr0 = dst.get_unchecked_mut(m_cx..).as_mut_ptr();
-                vst1_u8(dst_ptr0, vqshrn_n_u16::<7>(k0));
+                vst1_u8(dst_ptr0, vqrshrn_n_u16::<7>(k0));
                 m_cx += 8;
             }
 

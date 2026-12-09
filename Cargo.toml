@@ -2,7 +2,7 @@ workspace = { members = ["app/accelerate", "app"], exclude = ["fuzz"] }
 
 [package]
 name = "libblur"
-version = "0.24.2"
+version = "0.24.3"
 edition = "2024"
 description = "Fast image blurring in pure Rust"
 readme = "./README.md"

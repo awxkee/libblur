@@ -213,16 +213,16 @@ pub(crate) fn filter_symm_column_neon_uq15_u16_x3(
             let dst_ptr1 = dst1.get_unchecked_mut(cx..).as_mut_ptr();
             let dst_ptr2 = dst2.get_unchecked_mut(cx..).as_mut_ptr();
 
-            vst1_u16(dst_ptr0, vqshrn_n_u32::<15>(k0));
-            vst1_u16(dst_ptr1, vqshrn_n_u32::<15>(k1));
-            vst1_u16(dst_ptr2, vqshrn_n_u32::<15>(k2));
+            vst1_u16(dst_ptr0, vqrshrn_n_u32::<15>(k0));
+            vst1_u16(dst_ptr1, vqrshrn_n_u32::<15>(k1));
+            vst1_u16(dst_ptr2, vqrshrn_n_u32::<15>(k2));
 
             cx += 4;
         }
 
         let coeff = scanned_kernel.get_unchecked(half_len);
 
-        for x in cx..dst_stride {
+        for x in cx..image_width {
             let mut k0 = (*ref0.get_unchecked(x) as u32).mul(coeff);
             let mut k1 = (*ref1.get_unchecked(x) as u32).mul(coeff);
             let mut k2 = (*ref2.get_unchecked(x) as u32).mul(coeff);

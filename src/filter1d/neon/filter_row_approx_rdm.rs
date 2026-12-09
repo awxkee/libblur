@@ -78,7 +78,7 @@ fn executor_unit<const N: usize>(
 
             for i in 1..length {
                 let coeff = vdupq_n_s16(*scanned_kernel.get_unchecked(i) as i16);
-                let v_source = xvld1q_u8_x4(shifted_src.get_unchecked(i..).as_ptr());
+                let v_source = xvld1q_u8_x4(shifted_src.get_unchecked(i * N..).as_ptr());
                 k0 = vmlaq_hi_u8_s16(k0, v_source.0, coeff);
                 k1 = vmlaq_hi_u8_s16(k1, v_source.1, coeff);
                 k2 = vmlaq_hi_u8_s16(k2, v_source.2, coeff);
@@ -107,7 +107,7 @@ fn executor_unit<const N: usize>(
 
             for i in 1..length {
                 let coeff = vdupq_n_s16(*scanned_kernel.get_unchecked(i) as i16);
-                let v_source = xvld1q_u8_x2(shifted_src.get_unchecked(i..).as_ptr());
+                let v_source = xvld1q_u8_x2(shifted_src.get_unchecked(i * N..).as_ptr());
                 k0 = vmlaq_hi_u8_s16(k0, v_source.0, coeff);
                 k1 = vmlaq_hi_u8_s16(k1, v_source.1, coeff);
             }
@@ -128,7 +128,7 @@ fn executor_unit<const N: usize>(
 
             for i in 1..length {
                 let coeff = vdupq_n_s16(*scanned_kernel.get_unchecked(i) as i16);
-                let v_source = vld1q_u8(shifted_src.get_unchecked(i..).as_ptr());
+                let v_source = vld1q_u8(shifted_src.get_unchecked(i * N..).as_ptr());
                 k0 = vmlaq_hi_u8_s16(k0, v_source, coeff);
             }
 
@@ -148,7 +148,6 @@ fn executor_unit<const N: usize>(
 
             for i in 1..length {
                 let coeff = *scanned_kernel.get_unchecked(i);
-                let rollback = length - i - 1;
 
                 k0 += *shifted_src.get_unchecked(i * N) as i32 * coeff;
 
@@ -156,7 +155,7 @@ fn executor_unit<const N: usize>(
 
                 k2 += *shifted_src.get_unchecked(i * N + 2) as i32 * coeff;
 
-                k3 += *shifted_src.get_unchecked(rollback * N + 3) as i32 * coeff;
+                k3 += *shifted_src.get_unchecked(i * N + 3) as i32 * coeff;
             }
 
             *dst.get_unchecked_mut(cx) = k0.to_approx_();

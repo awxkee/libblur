@@ -367,7 +367,7 @@ where
     T: Default + Copy + Send + Sync + 'static + Debug,
     f64: PrimitiveCast<T>,
 {
-    image.check_layout()?;
+    image.check_layout_channels(CN)?;
     let pad_w = kernel_size.width / 2;
 
     let image_size = image.size();
@@ -390,7 +390,7 @@ where
     T: Default + Copy + Send + Sync + 'static + Debug,
     f64: PrimitiveCast<T>,
 {
-    image.check_layout()?;
+    image.check_layout_channels(CN)?;
     let pad_w = kernel_size.width / 2;
 
     let image_size = image.size();
