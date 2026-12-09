@@ -26,7 +26,6 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
-use crate::avx::shuffle;
 use crate::filter1d::arena::Arena;
 use crate::img_size::ImageSize;
 use num_complex::Complex;
@@ -116,22 +115,24 @@ fn filter_avx_row_complex_u8_f32_impl(
             let (z0, z1) = (_mm256_unpacklo_ps(r0, i0), _mm256_unpackhi_ps(r0, i0));
             let (z2, z3) = (_mm256_unpacklo_ps(r1, i1), _mm256_unpackhi_ps(r1, i1));
 
-            const M: i32 = shuffle(3, 1, 2, 0);
-            _mm256_storeu_si256(
+            // `unpacklo`/`unpackhi` interleave within each 128-bit lane: z0 holds
+            // pixels 0, 1, 4, 5 and z1 holds 2, 3, 6, 7. Take the low lanes, then
+            // the high lanes, to store them in order.
+            _mm256_storeu_ps(
                 dst0.as_mut_ptr().cast(),
-                _mm256_permute4x64_epi64::<M>(_mm256_castps_si256(z0)),
+                _mm256_permute2f128_ps::<0x20>(z0, z1),
             );
-            _mm256_storeu_si256(
+            _mm256_storeu_ps(
                 dst0.get_unchecked_mut(4..).as_mut_ptr().cast(),
-                _mm256_permute4x64_epi64::<M>(_mm256_castps_si256(z1)),
+                _mm256_permute2f128_ps::<0x31>(z0, z1),
             );
-            _mm256_storeu_si256(
+            _mm256_storeu_ps(
                 dst0.get_unchecked_mut(8..).as_mut_ptr().cast(),
-                _mm256_permute4x64_epi64::<M>(_mm256_castps_si256(z2)),
+                _mm256_permute2f128_ps::<0x20>(z2, z3),
             );
-            _mm256_storeu_si256(
+            _mm256_storeu_ps(
                 dst0.get_unchecked_mut(12..).as_mut_ptr().cast(),
-                _mm256_permute4x64_epi64::<M>(_mm256_castps_si256(z3)),
+                _mm256_permute2f128_ps::<0x31>(z2, z3),
             );
             cx += 16;
         }
@@ -172,14 +173,16 @@ fn filter_avx_row_complex_u8_f32_impl(
 
             let (z0, z1) = (_mm256_unpacklo_ps(r0, i0), _mm256_unpackhi_ps(r0, i0));
 
-            const M: i32 = shuffle(3, 1, 2, 0);
-            _mm256_storeu_si256(
+            // `unpacklo`/`unpackhi` interleave within each 128-bit lane: z0 holds
+            // pixels 0, 1, 4, 5 and z1 holds 2, 3, 6, 7. Take the low lanes, then
+            // the high lanes, to store them in order.
+            _mm256_storeu_ps(
                 dst0.as_mut_ptr().cast(),
-                _mm256_permute4x64_epi64::<M>(_mm256_castps_si256(z0)),
+                _mm256_permute2f128_ps::<0x20>(z0, z1),
             );
-            _mm256_storeu_si256(
+            _mm256_storeu_ps(
                 dst0.get_unchecked_mut(4..).as_mut_ptr().cast(),
-                _mm256_permute4x64_epi64::<M>(_mm256_castps_si256(z1)),
+                _mm256_permute2f128_ps::<0x31>(z0, z1),
             );
             cx += 8;
         }

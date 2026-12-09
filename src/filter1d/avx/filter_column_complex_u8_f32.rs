@@ -56,7 +56,9 @@ pub(crate) fn mq256_complex_mla(acc_r: __m256, r0i0: __m256, r: __m256, r_swop: 
     unsafe {
         let c0 = _mm256_mul_ps(r0i0, r);
         let c1 = _mm256_mul_ps(
-            _mm256_correct4x64_ps(_mm256_shuffle_ps::<{ shuffle(2, 3, 0, 1) }>(r0i0, r0i0)),
+            // `shuffle_ps` swaps re and im inside each 128-bit lane, which already
+            // keeps every complex value in place: no cross-lane permute.
+            _mm256_shuffle_ps::<{ shuffle(2, 3, 0, 1) }>(r0i0, r0i0),
             r_swop,
         );
         _mm256_add_ps(acc_r, _mm256_addsub_ps(c0, c1))
@@ -68,7 +70,9 @@ pub(crate) fn mq256_complex_mul(r0i0: __m256, r: __m256, r_swop: __m256) -> __m2
     unsafe {
         let c0 = _mm256_mul_ps(r0i0, r);
         let c1 = _mm256_mul_ps(
-            _mm256_correct4x64_ps(_mm256_shuffle_ps::<{ shuffle(2, 3, 0, 1) }>(r0i0, r0i0)),
+            // `shuffle_ps` swaps re and im inside each 128-bit lane, which already
+            // keeps every complex value in place: no cross-lane permute.
+            _mm256_shuffle_ps::<{ shuffle(2, 3, 0, 1) }>(r0i0, r0i0),
             r_swop,
         );
         _mm256_addsub_ps(c0, c1)
@@ -220,9 +224,15 @@ unsafe fn filter_avx_column_complex_u8_f32_impl(
             let v2 = _mm_cvtps_epi32(k2);
             let v3 = _mm_cvtps_epi32(k3);
 
+            // `shuf_table` gathers the real parts into the low 8 bytes. Its high
+            // 8 bytes repeat them (`pshufb` reads only the low 4 index bits), so
+            // join the low halves before narrowing.
             let packed = _mm_packus_epi16(
-                _mm_shuffle_epi8(_mm_packus_epi32(v0, v1), shuf_table),
-                _mm_shuffle_epi8(_mm_packus_epi32(v2, v3), shuf_table),
+                _mm_unpacklo_epi64(
+                    _mm_shuffle_epi8(_mm_packus_epi32(v0, v1), shuf_table),
+                    _mm_shuffle_epi8(_mm_packus_epi32(v2, v3), shuf_table),
+                ),
+                _mm_setzero_si128(),
             );
             _mm_storeu_si64(dst.get_unchecked_mut(cx..).as_mut_ptr().cast(), packed);
             cx += 8;

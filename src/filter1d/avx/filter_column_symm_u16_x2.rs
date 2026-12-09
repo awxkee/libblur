@@ -278,10 +278,10 @@ impl<const FMA: bool> ExecutionUnit<FMA> {
                             as *const __m128i,
                     );
                     let v_source0_1 = _mm_loadu_si128(
-                        brows0.get_unchecked(i).get_unchecked(cx..).as_ptr() as *const __m128i,
+                        brows1.get_unchecked(i).get_unchecked(cx..).as_ptr() as *const __m128i,
                     );
                     let v_source1_1 = _mm_loadu_si128(
-                        brows0.get_unchecked(rollback).get_unchecked(cx..).as_ptr()
+                        brows1.get_unchecked(rollback).get_unchecked(cx..).as_ptr()
                             as *const __m128i,
                     );
                     k0 = _mm_mul_add_symm_epi16_by_ps_x2::<FMA>(
