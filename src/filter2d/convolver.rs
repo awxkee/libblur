@@ -122,132 +122,33 @@ where
             return *unsafe { signal.get_unchecked(r as usize * sig_cols + c as usize) };
         }
 
-        let er = match self.edge_mode.vertical {
-            EdgeMode::Constant => return self.border_constant,
-            EdgeMode::Clamp => r.clamp(0, h - 1),
-            EdgeMode::Reflect => reflect_index(r, h) as isize,
-            EdgeMode::Reflect101 => reflect_index_101(r, h) as isize,
-            EdgeMode::Wrap => r.rem_euclid(h),
+        // Each axis follows its own edge mode, and only when it is out of range itself.
+        let er = if r >= 0 && r < h {
+            r
+        } else {
+            match self.edge_mode.vertical {
+                EdgeMode::Constant => return self.border_constant,
+                EdgeMode::Clamp => r.clamp(0, h - 1),
+                EdgeMode::Reflect => reflect_index(r, h) as isize,
+                EdgeMode::Reflect101 => reflect_index_101(r, h) as isize,
+                EdgeMode::Wrap => r.rem_euclid(h),
+            }
         };
 
-        let ec = match self.edge_mode.horizontal {
-            EdgeMode::Constant => return self.border_constant,
-            EdgeMode::Clamp => c.clamp(0, w - 1),
-            EdgeMode::Reflect => reflect_index(c, w) as isize,
-            EdgeMode::Reflect101 => reflect_index_101(c, w) as isize,
-            EdgeMode::Wrap => c.rem_euclid(w),
+        let ec = if c >= 0 && c < w {
+            c
+        } else {
+            match self.edge_mode.horizontal {
+                EdgeMode::Constant => return self.border_constant,
+                EdgeMode::Clamp => c.clamp(0, w - 1),
+                EdgeMode::Reflect => reflect_index(c, w) as isize,
+                EdgeMode::Reflect101 => reflect_index_101(c, w) as isize,
+                EdgeMode::Wrap => c.rem_euclid(w),
+            }
         };
 
         signal[er as usize * sig_cols + ec as usize]
     }
-
-    // /// full-linear convolution
-    // pub fn overlap_save_2d(
-    //     &self,
-    //     signal: &[T],
-    //     sig_rows: usize,
-    //     sig_cols: usize,
-    //     kernel: &[T],
-    //     ker_rows: usize,
-    //     ker_cols: usize,
-    // ) -> Vec<T> {
-    //     assert_eq!(signal.len(), sig_rows * sig_cols);
-    //     assert_eq!(kernel.len(), ker_rows * ker_cols);
-    //
-    //     let out_rows = sig_rows + ker_rows - 1;
-    //     let out_cols = sig_cols + ker_cols - 1;
-    //
-    //     let fft_rows = (self.block_rows + ker_rows - 1).next_power_of_two();
-    //     let fft_cols = (self.block_cols + ker_cols - 1).next_power_of_two();
-    //     let step_rows = fft_rows - (ker_rows - 1);
-    //     let step_cols = fft_cols - (ker_cols - 1);
-    //
-    //     let tile_len = fft_rows * fft_cols;
-    //     let complex_tile_len = fft_rows * ((fft_cols / 2) + 1);
-    //
-    //     let mut ker_spec = vec![Complex::new(T::zero(), T::zero()); complex_tile_len];
-    //     let mut ker_arena = vec![T::zero(); fft_rows * fft_cols];
-    //     ker_arena
-    //         .chunks_exact_mut(fft_cols)
-    //         .zip(kernel.chunks_exact(ker_cols))
-    //         .for_each(|(arena_row, ker_row)| {
-    //             arena_row[..ker_cols].copy_from_slice(ker_row);
-    //         });
-    //
-    //     let r2c = T::make_r2c_executor(fft_cols, fft_rows, 1).unwrap();
-    //     let c2r = T::make_c2r_executor(fft_cols, fft_rows, 1).unwrap();
-    //
-    //     let total_scratch = r2c.scratch_length().max(c2r.scratch_length());
-    //
-    //     r2c.execute(&ker_arena, &mut ker_spec).unwrap();
-    //
-    //     let num_row_frames = out_rows.div_ceil(step_rows);
-    //     let num_col_frames = out_cols.div_ceil(step_cols);
-    //     let total_frames = num_row_frames * num_col_frames;
-    //
-    //     let mut out = vec![T::zero(); out_rows * out_cols];
-    //     let unsafe_out = UnsafeSlice::new(&mut out);
-    //
-    //     let novtb = ThreadPool::new(self.thread_count);
-    //     parallel_range_with_context(
-    //         &novtb,
-    //         total_frames,
-    //         || TileContext {
-    //             tile: vec![T::zero(); tile_len],
-    //             complex_tile: vec![Complex::new(T::zero(), T::zero()); complex_tile_len],
-    //             scratch: vec![Complex::new(T::zero(), T::zero()); total_scratch],
-    //         },
-    //         |frame_idx, ctx| {
-    //             let fr = frame_idx / num_col_frames;
-    //             let fc = frame_idx % num_col_frames;
-    //
-    //             let out_row = fr * step_rows;
-    //             let out_col = fc * step_cols;
-    //             let src_row = out_row as isize - (ker_rows as isize - 1);
-    //             let src_col = out_col as isize - (ker_cols as isize - 1);
-    //
-    //             self.fill_tile(
-    //                 &mut ctx.tile,
-    //                 fft_cols,
-    //                 signal,
-    //                 sig_rows,
-    //                 sig_cols,
-    //                 src_row,
-    //                 src_col,
-    //             );
-    //
-    //             _ = r2c.execute_with_scratch(&ctx.tile, &mut ctx.complex_tile, &mut ctx.scratch);
-    //             T::mul_spectrum(
-    //                 &mut ctx.complex_tile,
-    //                 &ker_spec,
-    //                 (fft_cols / 2) + 1,
-    //                 fft_rows,
-    //                 (1. / (fft_rows * fft_cols) as f64).as_(),
-    //             );
-    //             _ = c2r.execute_with_scratch(
-    //                 &mut ctx.complex_tile,
-    //                 &mut ctx.tile,
-    //                 &mut ctx.scratch,
-    //             );
-    //
-    //             let valid_rows = step_rows.min(out_rows.saturating_sub(out_row));
-    //             let valid_cols = step_cols.min(out_cols.saturating_sub(out_col));
-    //
-    //             // Tiles write to non-overlapping output regions so no data races.
-    //             // Each (fr, fc) pair owns exactly out[out_row..out_row+valid_rows,
-    //             // out_col..out_col+valid_cols] — no two frames share a row+col pair.
-    //             (0..valid_rows).for_each(|vr| {
-    //                 let out_row_offset = (out_row + vr) * out_cols + out_col;
-    //                 let tile_row_offset = (ker_rows - 1 + vr) * fft_cols + (ker_cols - 1);
-    //                 let out_ptr = unsafe_out.get_ptr(out_row_offset);
-    //                 let dst_slice = unsafe { std::slice::from_raw_parts_mut(out_ptr, valid_cols) };
-    //                 dst_slice
-    //                     .copy_from_slice(&ctx.tile[tile_row_offset..tile_row_offset + valid_cols]);
-    //             });
-    //         },
-    //     );
-    //     out
-    // }
 
     pub(crate) fn overlap_save_2d<K: Clone + Debug + Default + Copy + 'static + Send + Sync>(
         &self,
@@ -264,9 +165,6 @@ where
         assert_eq!(signal.len(), sig_rows * sig_cols);
         assert_eq!(kernel.len(), ker_rows * ker_cols);
 
-        let out_rows = sig_rows + ker_rows - 1;
-        let out_cols = sig_cols + ker_cols - 1;
-
         let fft_rows = fft_next_good_size_real(self.block_rows + ker_rows - 1);
         let fft_cols = fft_next_good_size_real(self.block_cols + ker_cols - 1);
         let step_rows = fft_rows - (ker_rows - 1);
@@ -276,12 +174,15 @@ where
         let complex_tile_len = fft_rows * ((fft_cols / 2) + 1);
 
         let mut ker_spec = vec![Complex::new(T::zero(), T::zero()); complex_tile_len];
+        // Mirrored kernel: the linear convolution with it is the correlation `filter_2d` computes.
         let mut ker_arena = vec![T::zero(); fft_rows * fft_cols];
         ker_arena
             .chunks_exact_mut(fft_cols)
-            .zip(kernel.chunks_exact(ker_cols))
+            .zip(kernel.chunks_exact(ker_cols).rev())
             .for_each(|(arena_row, ker_row)| {
-                arena_row[..ker_cols].copy_from_slice(ker_row);
+                for (dst, &src) in arena_row[..ker_cols].iter_mut().zip(ker_row.iter().rev()) {
+                    *dst = src;
+                }
             });
 
         let r2c = T::make_r2c_executor(fft_cols, fft_rows, 1).unwrap();
@@ -294,8 +195,10 @@ where
 
         r2c.execute(&ker_arena, &mut ker_spec).unwrap();
 
-        let num_row_frames = out_rows.div_ceil(step_rows);
-        let num_col_frames = out_cols.div_ceil(step_cols);
+        // Only the centred `sig_rows x sig_cols` part of the full linear convolution is kept:
+        // destination pixel (y, x) is full-output pixel (y + half_r, x + half_c).
+        let num_row_frames = sig_rows.div_ceil(step_rows);
+        let num_col_frames = sig_cols.div_ceil(step_cols);
         let total_frames = num_row_frames * num_col_frames;
 
         let dst_stride = dst.row_stride() as usize;
@@ -314,10 +217,11 @@ where
                 let fr = frame_idx / num_col_frames;
                 let fc = frame_idx % num_col_frames;
 
-                let out_row = fr * step_rows;
-                let out_col = fc * step_cols;
-                let src_row = out_row as isize - (ker_rows as isize - 1);
-                let src_col = out_col as isize - (ker_cols as isize - 1);
+                // Destination block this frame produces.
+                let dst_row = fr * step_rows;
+                let dst_col = fc * step_cols;
+                let src_row = (dst_row + half_r) as isize - (ker_rows as isize - 1);
+                let src_col = (dst_col + half_c) as isize - (ker_cols as isize - 1);
 
                 self.fill_tile(
                     &mut ctx.tile,
@@ -343,47 +247,21 @@ where
                     &mut ctx.scratch,
                 );
 
-                let valid_rows = step_rows.min(out_rows.saturating_sub(out_row));
-                let valid_cols = step_cols.min(out_cols.saturating_sub(out_col));
+                let valid_rows = step_rows.min(sig_rows - dst_row);
+                let valid_cols = step_cols.min(sig_cols - dst_col);
 
-                // Tiles write to non-overlapping output regions so no data races.
-                // Each (fr, fc) pair owns exactly out[out_row..out_row+valid_rows,
-                // out_col..out_col+valid_cols] — no two frames share a row+col pair.
-                (0..valid_rows).for_each(|vr| {
-                    let dst_row = (out_row + vr) as isize - half_r as isize;
-                    if dst_row < 0 || dst_row >= sig_rows as isize {
-                        return; // this tile row falls in the ramp-up/ramp-down border
-                    }
-
-                    let tile_row_offset = (ker_rows - 1 + vr) * fft_cols + (ker_cols - 1);
-
-                    // find the valid column range that lands inside dst
-                    let dst_col_start = out_col as isize - half_c as isize;
-
-                    // clamp to [0, sig_cols)
-                    let valid_start = (-dst_col_start).max(0) as usize; // skip left ramp
-                    let valid_end = (sig_cols as isize - dst_col_start)
-                        .min(valid_cols as isize)
-                        .max(0) as usize;
-
-                    if valid_start >= valid_end {
-                        return;
-                    }
-
-                    let dst_offset = dst_row as usize * dst_stride
-                        + (dst_col_start + valid_start as isize) as usize;
-                    let tile_offset = tile_row_offset + valid_start;
-                    let copy_len = valid_end - valid_start;
-
+                // Frames own disjoint destination blocks, so no two write the same pixel.
+                for vr in 0..valid_rows {
+                    let tile_offset = (ker_rows - 1 + vr) * fft_cols + (ker_cols - 1);
+                    let dst_offset = (dst_row + vr) * dst_stride + dst_col;
                     let dst_slice = unsafe {
-                        std::slice::from_raw_parts_mut(unsafe_dst.get_ptr(dst_offset), copy_len)
+                        std::slice::from_raw_parts_mut(unsafe_dst.get_ptr(dst_offset), valid_cols)
                     };
-
                     dst_slice
                         .iter_mut()
-                        .zip(ctx.tile[tile_offset..tile_offset + copy_len].iter())
+                        .zip(ctx.tile[tile_offset..tile_offset + valid_cols].iter())
                         .for_each(|(d, s)| *d = s.to_());
-                });
+                }
             },
         );
     }

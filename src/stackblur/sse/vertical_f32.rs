@@ -205,8 +205,8 @@ unsafe fn stack_blur_pass_vert_sse<const CN: usize>(
             if yp > hm {
                 yp = hm;
             }
-            src_ptr = cx + yp as usize * stride as usize;
-            let mut dst_ptr = cx;
+            src_ptr = x + yp as usize * stride as usize;
+            let mut dst_ptr = x;
             for _ in 0..height {
                 let blurred = _mm_mul_ps(sums, v_mul_value);
                 _mm_store_ss(pixels.get_ptr(dst_ptr), blurred);

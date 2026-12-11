@@ -73,7 +73,7 @@ impl FftFactory<f32> for f32 {
         thread_count: usize,
     ) -> Result<Arc<dyn TwoDimensionalExecutorC2R<f32> + Send + Sync>, BlurError> {
         Zaft::make_2d_c2r_fft_f32(width, height, thread_count)
-            .map_err(|_| BlurError::FftChannelsNotSupported)
+            .map_err(|x| BlurError::FftError(x.to_string()))
     }
 
     fn make_r2c_executor(
@@ -82,7 +82,7 @@ impl FftFactory<f32> for f32 {
         thread_count: usize,
     ) -> Result<Arc<dyn TwoDimensionalExecutorR2C<f32> + Send + Sync>, BlurError> {
         Zaft::make_2d_r2c_fft_f32(width, height, thread_count)
-            .map_err(|_| BlurError::FftChannelsNotSupported)
+            .map_err(|x| BlurError::FftError(x.to_string()))
     }
 
     fn make_fft(
@@ -92,7 +92,7 @@ impl FftFactory<f32> for f32 {
         thread_count: usize,
     ) -> Result<Arc<dyn TwoDimensionalFftExecutor<f32> + Send + Sync>, BlurError> {
         Zaft::make_2d_c2c_fft_f32(width, height, direction, thread_count)
-            .map_err(|_| BlurError::FftChannelsNotSupported)
+            .map_err(|x| BlurError::FftError(x.to_string()))
     }
 }
 
@@ -103,7 +103,7 @@ impl FftFactory<f64> for f64 {
         thread_count: usize,
     ) -> Result<Arc<dyn TwoDimensionalExecutorC2R<f64> + Send + Sync>, BlurError> {
         Zaft::make_2d_c2r_fft_f64(width, height, thread_count)
-            .map_err(|_| BlurError::FftChannelsNotSupported)
+            .map_err(|x| BlurError::FftError(x.to_string()))
     }
 
     fn make_r2c_executor(
@@ -112,7 +112,7 @@ impl FftFactory<f64> for f64 {
         thread_count: usize,
     ) -> Result<Arc<dyn TwoDimensionalExecutorR2C<f64> + Send + Sync>, BlurError> {
         Zaft::make_2d_r2c_fft_f64(width, height, thread_count)
-            .map_err(|_| BlurError::FftChannelsNotSupported)
+            .map_err(|x| BlurError::FftError(x.to_string()))
     }
 
     fn make_fft(
@@ -122,7 +122,7 @@ impl FftFactory<f64> for f64 {
         thread_count: usize,
     ) -> Result<Arc<dyn TwoDimensionalFftExecutor<f64> + Send + Sync>, BlurError> {
         Zaft::make_2d_c2c_fft_f64(width, height, direction, thread_count)
-            .map_err(|_| BlurError::FftChannelsNotSupported)
+            .map_err(|x| BlurError::FftError(x.to_string()))
     }
 }
 
@@ -178,21 +178,22 @@ where
         }));
     }
 
-    if kernel_width < 200 && kernel_height < 200 {
-        let block_size_x = if kernel_width > 95 {
+    // Overlap-save in tiles: about the same single-threaded cost as one whole-image transform
+    // up to kernels of ~280 on a 3 MP image, and it splits across threads far better. Above
+    // that, or when the whole image fits in a tile, one transform of the padded image wins.
+    let block = |k: usize| {
+        if k > 95 {
             512
-        } else if kernel_width > 66 {
+        } else if k > 66 {
             256
         } else {
             128
-        };
-        let block_size_y = if kernel_height > 95 {
-            512
-        } else if kernel_height > 66 {
-            256
-        } else {
-            128
-        };
+        }
+    };
+    let block_size_x = block(kernel_width);
+    let block_size_y = block(kernel_height);
+    let fits_one_tile = src.width as usize <= block_size_x && src.height as usize <= block_size_y;
+    if kernel_width < 280 && kernel_height < 280 && !fits_one_tile {
         let convolver = FftConvolve {
             border_constant: border_constant.v0.as_(),
             edge_mode: edge_modes,
@@ -200,12 +201,17 @@ where
             block_cols: block_size_x,
             block_rows: block_size_y,
         };
-        let arena_source = src
+        // Tightly packed: the source rows may be padded past `width`.
+        let width = src.width as usize;
+        let mut arena_source = Vec::with_capacity(width * src.height as usize);
+        for row in src
             .data
             .as_ref()
-            .iter()
-            .map(|&v| v.as_())
-            .collect::<Vec<F>>();
+            .chunks(src.row_stride() as usize)
+            .take(src.height as usize)
+        {
+            arena_source.extend(row[..width].iter().map(|&v| -> F { v.as_() }));
+        }
 
         convolver.overlap_save_2d(
             dst,
@@ -245,6 +251,8 @@ where
 
     let mut kernel_arena = vec![F::default(); best_height * best_width];
 
+    // The kernel goes in mirrored around its centre, so the spectrum product gives correlation,
+    // `dst(y, x) = sum k(i, j) * src(y + i - kh / 2, x + j - kw / 2)`, as `filter_2d` does.
     let shift_x = kernel_width as isize / 2;
     let shift_y = kernel_height as isize / 2;
 
@@ -255,8 +263,8 @@ where
             .enumerate()
             .for_each(|(y, row)| {
                 for (x, item) in row.iter().enumerate() {
-                    let new_y = (y as isize - shift_y).rem_euclid(best_height as isize) as usize;
-                    let new_x = (x as isize - shift_x).rem_euclid(best_width as isize) as usize;
+                    let new_y = (shift_y - y as isize).rem_euclid(best_height as isize) as usize;
+                    let new_x = (shift_x - x as isize).rem_euclid(best_width as isize) as usize;
                     kernel_arena[new_y * best_width + new_x] = *item;
                 }
             });
@@ -268,8 +276,8 @@ where
             .enumerate()
             .for_each(|(y, row)| {
                 for (x, item) in row.iter().enumerate() {
-                    let new_y = (y as isize - shift_y).rem_euclid_fast(&divider_height) as usize;
-                    let new_x = (x as isize - shift_x).rem_euclid_fast(&divider_width) as usize;
+                    let new_y = (shift_y - y as isize).rem_euclid_fast(&divider_height) as usize;
+                    let new_x = (shift_x - x as isize).rem_euclid_fast(&divider_width) as usize;
                     kernel_arena[new_y * best_width + new_x] = *item;
                 }
             });

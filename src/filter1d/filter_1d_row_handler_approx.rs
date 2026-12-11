@@ -105,6 +105,19 @@ impl Filter1DRowHandlerApprox<u8, i32> for u8 {
         is_symmetric_kernel: bool,
         kernel: &[i32],
     ) -> Arc<dyn ResolveRowHandlerApprox<u8> + Send + Sync> {
+        if !crate::filter1d::filter_1d_column_handler_approx::q15_i16_safe(kernel) {
+            return if is_symmetric_kernel {
+                Arc::new(RowHandlerApprox {
+                    single_row: filter_row_symmetric_approx::<u8, i32, N>,
+                    kernel: kernel.to_vec(),
+                })
+            } else {
+                Arc::new(RowHandlerApprox {
+                    single_row: filter_row_approx::<u8, i32, N>,
+                    kernel: kernel.to_vec(),
+                })
+            };
+        }
         if is_symmetric_kernel {
             #[cfg(feature = "rdm")]
             {
@@ -144,6 +157,19 @@ impl Filter1DRowHandlerApprox<u8, i32> for u8 {
         is_kernel_symmetric: bool,
         kernel: &[i32],
     ) -> Arc<dyn ResolveRowHandlerApprox<u8> + Send + Sync> {
+        if !crate::filter1d::filter_1d_column_handler_approx::q15_i16_safe(kernel) {
+            return if is_kernel_symmetric {
+                Arc::new(RowHandlerApprox {
+                    single_row: filter_row_symmetric_approx::<u8, i32, N>,
+                    kernel: kernel.to_vec(),
+                })
+            } else {
+                Arc::new(RowHandlerApprox {
+                    single_row: filter_row_approx::<u8, i32, N>,
+                    kernel: kernel.to_vec(),
+                })
+            };
+        }
         #[cfg(all(target_arch = "x86_64", feature = "avx"))]
         if std::arch::is_x86_feature_detected!("avx2") {
             let v_prepared = kernel

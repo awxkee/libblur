@@ -29,7 +29,8 @@
 use crate::fast_divide::{DividerIsize, RemEuclidFast};
 use crate::filter1d::{ArenaPads, make_arena};
 use crate::filter2d::fft_utils::fft_next_good_size;
-use crate::filter2d::scan_se_2d::scan_se_2d_complex;
+use crate::filter2d::filter_2d_fft_real::filter_2d_fft_real_impl;
+use crate::filter2d::scan_se_2d::{scan_se_2d, scan_se_2d_complex};
 use crate::to_storage::ToStorage;
 use crate::{
     BlurError, BlurImage, BlurImageMut, EdgeMode2D, FastBlurChannels, FftNumber, KernelShape,
@@ -43,7 +44,9 @@ use zaft::FftDirection;
 
 /// Performs 2D non-separable convolution on single plane image using FFT.
 ///
-/// This method does convolution using spectrum multiplication via fft.
+/// This method does convolution using spectrum multiplication via fft. The kernel is applied
+/// the same way as in [crate::filter_2d] (correlation: it is not mirrored), so both give the
+/// same result and can be swapped for each other.
 ///
 /// # Arguments
 ///
@@ -73,27 +76,55 @@ where
     i32: AsPrimitive<F>,
     f64: AsPrimitive<T> + AsPrimitive<FftIntermediate>,
 {
-    let complex_kernel = kernel
+    src.check_layout()?;
+    dst.check_layout(Some(src))?;
+    src.size_matches_mut(dst)?;
+
+    if src.channels != FastBlurChannels::Plane {
+        return Err(BlurError::FftChannelsNotSupported);
+    }
+
+    if scan_se_2d(kernel, kernel_shape).is_empty() {
+        copy_plane(src, dst);
+        return Ok(());
+    }
+
+    // A real kernel needs only the real-to-complex transforms, about half the work of the
+    // complex path.
+    let kernel = kernel
         .iter()
-        .map(|&x| Complex {
-            re: x.as_(),
-            im: 0.0f64.as_(),
-        })
-        .collect::<Vec<_>>();
-    filter_2d_fft_complex::<T, FftIntermediate>(
+        .map(|&x| x.as_())
+        .collect::<Vec<FftIntermediate>>();
+    let thread_count = threading_policy.thread_count(src.width, src.height);
+    filter_2d_fft_real_impl::<T, FftIntermediate>(
         src,
         dst,
-        &complex_kernel,
+        &kernel,
         kernel_shape,
         edge_modes,
         border_constant,
-        threading_policy,
+        thread_count,
     )
+}
+
+fn copy_plane<T: Copy + Default + Debug>(src: &BlurImage<T>, dst: &mut BlurImageMut<T>) {
+    let width = src.width as usize;
+    let dst_stride = dst.row_stride() as usize;
+    for (src, dst) in src
+        .data
+        .chunks(src.row_stride() as usize)
+        .zip(dst.data.borrow_mut().chunks_mut(dst_stride))
+        .take(src.height as usize)
+    {
+        dst[..width].copy_from_slice(&src[..width]);
+    }
 }
 
 /// Performs 2D non-separable convolution on single plane image using FFT with complex kernel.
 ///
-/// This method does convolution using spectrum multiplication via fft.
+/// This method does convolution using spectrum multiplication via fft. The kernel is applied
+/// the same way as in [crate::filter_2d] (correlation: it is not mirrored), so both give the
+/// same result and can be swapped for each other.
 ///
 /// # Arguments
 ///
@@ -132,18 +163,8 @@ where
     let thread_count = threading_policy.thread_count(src.width, src.height);
     let pool = novtb::ThreadPool::new(thread_count);
 
-    let analyzed_se = scan_se_2d_complex(kernel, kernel_shape);
-    if analyzed_se.is_empty() {
-        let dst_stride = dst.row_stride() as usize;
-        for (src, dst) in src
-            .data
-            .chunks_exact(src.row_stride() as usize)
-            .zip(dst.data.borrow_mut().chunks_exact_mut(dst_stride))
-        {
-            for (src, dst) in src.iter().zip(dst.iter_mut()) {
-                *dst = *src;
-            }
-        }
+    if scan_se_2d_complex(kernel, kernel_shape).is_empty() {
+        copy_plane(src, dst);
         return Ok(());
     }
 
@@ -223,6 +244,8 @@ where
 
     let mut kernel_arena = vec![Complex::<FftIntermediate>::default(); best_height * best_width];
 
+    // The kernel goes in mirrored around its centre, so the spectrum product gives correlation,
+    // `dst(y, x) = sum k(i, j) * src(y + i - kh / 2, x + j - kw / 2)`, as `filter_2d` does.
     let shift_x = kernel_width as isize / 2;
     let shift_y = kernel_height as isize / 2;
 
@@ -233,8 +256,8 @@ where
             .enumerate()
             .for_each(|(y, row)| {
                 for (x, item) in row.iter().enumerate() {
-                    let new_y = (y as isize - shift_y).rem_euclid(best_height as isize) as usize;
-                    let new_x = (x as isize - shift_x).rem_euclid(best_width as isize) as usize;
+                    let new_y = (shift_y - y as isize).rem_euclid(best_height as isize) as usize;
+                    let new_x = (shift_x - x as isize).rem_euclid(best_width as isize) as usize;
                     kernel_arena[new_y * best_width + new_x] = *item;
                 }
             });
@@ -246,8 +269,8 @@ where
             .enumerate()
             .for_each(|(y, row)| {
                 for (x, item) in row.iter().enumerate() {
-                    let new_y = (y as isize - shift_y).rem_euclid_fast(&divider_height) as usize;
-                    let new_x = (x as isize - shift_x).rem_euclid_fast(&divider_width) as usize;
+                    let new_y = (shift_y - y as isize).rem_euclid_fast(&divider_height) as usize;
+                    let new_x = (shift_x - x as isize).rem_euclid_fast(&divider_width) as usize;
                     kernel_arena[new_y * best_width + new_x] = *item;
                 }
             });
@@ -260,14 +283,27 @@ where
         pool.thread_count(),
     )?;
 
-    let mut scratch = vec![Complex::<FftIntermediate>::default(); fft_forward.scratch_length()];
+    let fft_inverse = FftIntermediate::make_fft(
+        best_width,
+        best_height,
+        FftDirection::Inverse,
+        pool.thread_count(),
+    )?;
+
+    // Sized for both plans: the inverse one may need more than the forward one.
+    let mut scratch = vec![
+        Complex::<FftIntermediate>::default();
+        fft_forward
+            .scratch_length()
+            .max(fft_inverse.scratch_length())
+    ];
 
     fft_forward
         .execute_with_scratch(&mut arena_source, &mut scratch)
-        .map_err(|_| BlurError::FftChannelsNotSupported)?;
+        .map_err(|x| BlurError::FftError(x.to_string()))?;
     fft_forward
         .execute_with_scratch(&mut kernel_arena, &mut scratch)
-        .map_err(|_| BlurError::FftChannelsNotSupported)?;
+        .map_err(|x| BlurError::FftError(x.to_string()))?;
 
     let norm_factor = 1f64 / (best_width * best_height) as f64;
 
@@ -281,16 +317,9 @@ where
 
     arena_source.resize(0, Complex::<FftIntermediate>::default());
 
-    let fft_inverse = FftIntermediate::make_fft(
-        best_width,
-        best_height,
-        FftDirection::Inverse,
-        pool.thread_count(),
-    )?;
-
     fft_inverse
         .execute_with_scratch(&mut kernel_arena, &mut scratch)
-        .map_err(|_| BlurError::FftChannelsNotSupported)?;
+        .map_err(|x| BlurError::FftError(x.to_string()))?;
 
     let dst_stride = dst.row_stride() as usize;
 
