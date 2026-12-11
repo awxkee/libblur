@@ -737,7 +737,7 @@ fn box_blur_vertical_pass_neon_any(
             store_6 = vmull_u16(i16_l11, vget_low_u16(v_edge_count));
             store_7 = vmull_high_u16(i16_h11, v_edge_count);
 
-            for y in 1..=half_kernel.min(height) {
+            for y in 1..=half_kernel {
                 let y_src_shift = (y as usize).min(height as usize - 1) * src_stride as usize;
                 let s_ptr = src.as_ptr().add(y_src_shift + px);
 
@@ -823,7 +823,7 @@ fn box_blur_vertical_pass_neon_any(
             store_2 = vmull_u16(i16_l1, vget_low_u16(v_edge_count));
             store_3 = vmull_high_u16(i16_h1, v_edge_count);
 
-            for y in 1..=half_kernel.min(height) {
+            for y in 1..=half_kernel {
                 let y_src_shift = (y as usize).min(height as usize - 1) * src_stride as usize;
                 let s_ptr = src.as_ptr().add(y_src_shift + px);
 
@@ -872,7 +872,7 @@ fn box_blur_vertical_pass_neon_any(
             store_0 = vmull_u16(i16_l0, vget_low_u16(v_edge_count));
             store_1 = vmull_high_u16(i16_h0, v_edge_count);
 
-            for y in 1..=half_kernel.min(height) {
+            for y in 1..=half_kernel {
                 let y_src_shift = (y as usize).min(height as usize - 1) * src_stride as usize;
                 let s_ptr = src.as_ptr().add(y_src_shift + px);
 
@@ -908,7 +908,7 @@ fn box_blur_vertical_pass_neon_any(
 
             store_0 = vmull_u16(i16_l0, vget_low_u16(v_edge_count));
 
-            for y in 1..=half_kernel.min(height) {
+            for y in 1..=half_kernel {
                 let y_src_shift = (y as usize).min(height as usize - 1) * src_stride as usize;
                 let s_ptr = src.as_ptr().add(y_src_shift + px);
 

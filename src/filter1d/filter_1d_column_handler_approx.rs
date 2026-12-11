@@ -48,50 +48,50 @@ pub trait ResolveColumnHandlerApprox<T>: Send + Sync {
 }
 
 #[allow(unused)]
-pub(crate) fn make_q07_weights(weights: &[i32]) -> Vec<i8> {
-    let mut shifted = weights
-        .iter()
-        .map(|&x| (x >> 8).min(i8::MAX as i32) as i8)
-        .collect::<Vec<_>>();
-    let mut sum: u32 = shifted.iter().map(|&x| x as u32).sum();
-    if sum > 128 {
-        let half = shifted.len() / 2;
-        while sum > 128 {
-            shifted[half] = shifted[half].saturating_sub(1);
-            sum -= 1;
-        }
-    } else if sum < 128 {
-        let half = shifted.len() / 2;
-        while sum < 128 {
-            shifted[half] = shifted[half].saturating_add(1);
-            sum += 1;
-        }
-    }
-    shifted
+/// Quantizes a Q15 kernel to Q0.7: each tap is rounded to the nearest 1/128
+/// and the center tap takes the remainder, so the taps sum to exactly 128 and
+/// a flat area keeps its brightness.
+fn quantize_q07(weights: &[i32]) -> Vec<i32> {
+    let mut q: Vec<i32> = weights.iter().map(|&x| (x + (1 << 7)) >> 8).collect();
+    let sum: i32 = q.iter().sum();
+    let half = q.len() / 2;
+    q[half] += 128 - sum;
+    q
 }
 
+/// Whether the 7-bit kernels can run `weights`: every tap positive, and every
+/// quantized tap, the centre included, fitting in 0..=127. The x86 kernels
+/// multiply by signed bytes, so a centre of 128 (a kernel close to identity)
+/// cannot be held and goes to the 16-bit path instead.
+pub(crate) fn q07_eligible(weights: &[i32]) -> bool {
+    weights.iter().all(|&x| x > 0)
+        && quantize_q07(weights)
+            .iter()
+            .all(|&x| (0..=127).contains(&x))
+}
+
+/// Whether the 16-bit SIMD kernels for u8 can run a Q15 `kernel`. They hold
+/// each tap in an `i16` and accumulate Q6 pixels in `i16`, so a tap must stay
+/// below 1.0 and the taps' absolute sum at most 1.5; sharpening kernels and the
+/// like go to the scalar fixed-point path instead.
+pub(crate) fn q15_i16_safe(kernel: &[i32]) -> bool {
+    kernel.iter().all(|&x| x.unsigned_abs() <= i16::MAX as u32)
+        && kernel.iter().map(|&x| x.unsigned_abs() as u64).sum::<u64>() <= 3 << 14
+}
+
+/// Q0.7 weights summing to 128. Only valid when [q07_eligible] holds.
+#[allow(unused)]
+pub(crate) fn make_q07_weights(weights: &[i32]) -> Vec<i8> {
+    debug_assert!(q07_eligible(weights));
+    quantize_q07(weights).iter().map(|&x| x as i8).collect()
+}
+
+/// UQ0.7 weights summing to 128. Only valid when [q07_eligible] holds.
 #[cfg(all(target_arch = "aarch64", feature = "neon"))]
 #[allow(unused)]
 pub(crate) fn make_uq07_weights(weights: &[i32]) -> Vec<u8> {
-    let mut shifted = weights
-        .iter()
-        .map(|&x| (x >> 8).min(i8::MAX as i32) as u8)
-        .collect::<Vec<_>>();
-    let mut sum: u32 = shifted.iter().map(|&x| x as u32).sum();
-    if sum > 128 {
-        let half = shifted.len() / 2;
-        while sum > 128 {
-            shifted[half] = shifted[half].saturating_sub(1);
-            sum -= 1;
-        }
-    } else if sum < 128 {
-        let half = shifted.len() / 2;
-        while sum < 128 {
-            shifted[half] = shifted[half].saturating_add(1);
-            sum += 1;
-        }
-    }
-    shifted
+    debug_assert!(q07_eligible(weights));
+    quantize_q07(weights).iter().map(|&x| x as u8).collect()
 }
 
 struct ColumnHandlerApprox<T, F> {
@@ -160,6 +160,17 @@ impl BuildColumnHandlerApprox<u8, i32> for u8 {
         is_kernel_symmetric: bool,
         kernel: &[i32],
     ) -> Arc<dyn ResolveColumnHandlerApprox<u8> + Send + Sync> {
+        if !q15_i16_safe(kernel) {
+            return Arc::new(ColumnHandlerApprox {
+                single_row: if is_kernel_symmetric {
+                    filter_column_symmetric_approx
+                } else {
+                    filter_column_approx
+                },
+                multiple_rows: None,
+                kernel: kernel.to_vec(),
+            });
+        }
         let _single_row: fn(Arena, &[&[u8]], &mut [u8], ImageSize, &[i32]);
         let _multiple_rows: Option<
             fn(Arena, FilterBrows<u8>, &mut [u8], ImageSize, usize, &[i32]),
@@ -169,7 +180,7 @@ impl BuildColumnHandlerApprox<u8, i32> for u8 {
         if is_kernel_symmetric && std::arch::is_x86_feature_detected!("avx512bw") {
             use crate::filter1d::avx512::filter_column_avx512_symm_u8_i32_app;
             let single_row = filter_column_avx512_symm_u8_i32_app;
-            if is_kernel_symmetric && kernel.len() <= 7 && kernel.iter().all(|&x| x > 0) {
+            if is_kernel_symmetric && kernel.len() <= 7 && q07_eligible(kernel) {
                 let q07_weights = make_q07_weights(kernel);
                 use crate::filter1d::avx512::filter_column_avx512_symm_u8_uq0_7;
                 let v_prepared = q07_weights
@@ -205,7 +216,7 @@ impl BuildColumnHandlerApprox<u8, i32> for u8 {
                 filter_column_avx_symm_u8_i32_app, filter_column_avx_symm_u8_i32_app_x2,
                 filter_column_avx_u8_i32_app,
             };
-            if is_kernel_symmetric && kernel.len() <= 7 && kernel.iter().all(|&x| x > 0) {
+            if is_kernel_symmetric && kernel.len() <= 7 && q07_eligible(kernel) {
                 let q07_weights = make_q07_weights(kernel);
                 let v_prepared = q07_weights
                     .iter()
@@ -248,7 +259,7 @@ impl BuildColumnHandlerApprox<u8, i32> for u8 {
                 filter_column_sse_symm_u8_uq0_7, filter_column_sse_u8_i32_app,
                 filter_column_symm_u8_i32_app,
             };
-            if is_kernel_symmetric && kernel.len() <= 7 && kernel.iter().all(|&x| x > 0) {
+            if is_kernel_symmetric && kernel.len() <= 7 && q07_eligible(kernel) {
                 let q07_weights = make_q07_weights(kernel);
                 let v_prepared = q07_weights
                     .iter()
@@ -288,7 +299,7 @@ impl BuildColumnHandlerApprox<u8, i32> for u8 {
                 filter_column_neon_u8_i32_app, filter_column_symm_neon_u8_i32_app,
             };
             if is_kernel_symmetric {
-                if kernel.len() <= 7 && kernel.iter().all(|&x| x > 0) {
+                if kernel.len() <= 7 && q07_eligible(kernel) {
                     let q07_weights = make_uq07_weights(kernel);
                     use crate::filter1d::neon::filter_column_symm_neon_u8_uq0_7;
                     return Arc::new(ColumnHandlerApprox {

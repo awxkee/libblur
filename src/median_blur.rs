@@ -34,69 +34,45 @@ struct MedianHistogram {
     n: i32,
 }
 
+/// Adds `weight` (negative to remove) copies of the window column `x`, rows `[y - r, y + r]`,
+/// to the histogram. Edges are replicated: rows and columns outside the image read the
+/// nearest one inside, so rows above the image count as extra copies of row 0.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn add_rgb_pixels<const CN: usize>(
+fn add_column<const CN: usize>(
     src: &[u8],
     src_stride: u32,
     y: i64,
     x: i64,
     width: u32,
     height: u32,
-    size: u32,
+    radius: u32,
+    weight: i32,
     histogram: &mut MedianHistogram,
 ) {
-    if x < 0 || x >= width as i64 {
-        return;
-    }
-    let px = x as usize * CN;
-    let cap = (y + size as i64).min(height as i64 - 1);
-    let start = y - size as i64;
-    for i in start..=cap {
-        if i < 0 {
-            continue;
-        }
-        let y_shift = i as usize * src_stride as usize;
-        let bytes_offset = y_shift + px;
+    let px = x.clamp(0, width as i64 - 1) as usize * CN;
+    let last = height as i64 - 1;
+    let (top, bottom) = (y - radius as i64, y + radius as i64);
+    let mut add_row = |i: i64, w: i32| {
+        let bytes_offset = i as usize * src_stride as usize + px;
         for (c, channel) in histogram.rgba.iter_mut().take(CN).enumerate() {
             let v0 = unsafe { *src.get_unchecked(bytes_offset + c) };
-            channel[v0 as usize] += 1;
+            channel[v0 as usize] += w;
         }
-        histogram.n += 1;
+    };
+    for i in top.max(0)..=bottom.min(last) {
+        add_row(i, weight);
     }
+    if top < 0 {
+        add_row(0, weight * (-top).min(bottom + 1) as i32);
+    }
+    if bottom > last {
+        add_row(last, weight * (bottom - last).min(bottom - top + 1) as i32);
+    }
+    histogram.n += weight * (2 * radius as i32 + 1);
 }
 
-#[inline(always)]
-fn remove_rgb_pixels<const CN: usize>(
-    src: &[u8],
-    src_stride: u32,
-    y: i64,
-    x: i64,
-    width: u32,
-    height: u32,
-    size: u32,
-    histogram: &mut MedianHistogram,
-) {
-    if x < 0 || x >= width as i64 {
-        return;
-    }
-    let px = x as usize * CN;
-    let cap = (y + size as i64).min(height as i64 - 1);
-    let start = y - size as i64;
-    for i in start..=cap {
-        if i < 0 {
-            continue;
-        }
-        let y_shift = i as usize * src_stride as usize;
-        let bytes_offset = y_shift + px;
-        for (c, channel) in histogram.rgba.iter_mut().take(CN).enumerate() {
-            let v0 = unsafe { *src.get_unchecked(bytes_offset + c) };
-            channel[v0 as usize] -= 1;
-        }
-        histogram.n -= 1;
-    }
-}
-
+/// Fills the histogram with the window centred on column 0 of row `y`.
 #[inline(always)]
 fn init_histogram<const CN: usize>(
     src: &[u8],
@@ -110,9 +86,20 @@ fn init_histogram<const CN: usize>(
     histogram.rgba = [[0; 256]; 4];
     histogram.n = 0;
 
-    for j in 0..=radius.min(width - 1) {
-        add_rgb_pixels::<CN>(
-            src, src_stride, y as i64, j as i64, width, height, radius, histogram,
+    // Columns -r..=r, clamped: column 0 counts r + 1 times, the last column takes what runs
+    // past the right edge, and each column between counts once.
+    let r = radius as i64;
+    let last = width as i64 - 1;
+    for x in 0..=r.min(last) {
+        let mut copies = 1;
+        if x == 0 {
+            copies += r as i32;
+        }
+        if x == last && r > last {
+            copies += (r - last) as i32;
+        }
+        add_column::<CN>(
+            src, src_stride, y as i64, x, width, height, radius, copies, histogram,
         );
     }
 }
@@ -205,8 +192,9 @@ fn ct_bump(coarse: &mut [CtBins], fine: &mut [CtBins], columns: usize, x: usize,
 /// column, the kernel histogram is the sum of `2r + 1` of them, and a two-level (16 coarse,
 /// 16x16 fine) layout so only the fine segment holding the median is brought up to date.
 ///
-/// Produces exactly what the sliding histogram below does: the window is truncated at the image
-/// borders and the result is the first intensity whose cumulative count reaches `n / 2 + 1`.
+/// Produces exactly what the sliding histogram below does: edges are replicated, so every
+/// window holds `(2r + 1)^2` samples, and the result is the first intensity whose cumulative
+/// count reaches half of that plus one, as the 3x3, 5x5 and 7x7 SIMD paths do.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn median_blur_constant_time<const CN: usize>(
@@ -282,73 +270,66 @@ fn median_ct_stripe<const CN: usize>(
     coarse.fill([0; 16]);
     fine.fill([0; 16]);
 
-    let row = |y: usize| {
-        let start = y * src_stride + s0 * CN;
+    // Edges are replicated: a row or column outside the image reads the nearest one inside.
+    let last_row = height as i64 - 1;
+    let row = |y: i64| {
+        let start = y.clamp(0, last_row) as usize * src_stride + s0 * CN;
         &src[start..start + columns * CN]
     };
+    // Local index of source column `x`, clamped into the image. Every column this stripe
+    // asks for, `[x0 - radius, x1 + radius)`, lands inside `[s0, s0 + columns)`.
+    let column = |x: i64| x.clamp(0, width as i64 - 1) as usize - s0;
+    let radius_i = radius as i64;
 
     // Column histograms hold rows [y - r, y + r]; before the first row they are one step behind.
-    for y in start_y.saturating_sub(radius + 1)..(start_y + radius).min(height) {
+    let start_i = start_y as i64;
+    for y in start_i - radius_i - 1..start_i + radius_i {
         for (x, px) in row(y).as_chunks::<CN>().0.iter().enumerate() {
             ct_bump(coarse, fine, columns, x, px[c], 1);
         }
     }
 
+    // Every window holds the full kernel, so the median rank never changes.
+    let rank = ((kernel * kernel) / 2 + 1) as u16;
+
     for y in start_y..end_y {
         // Slide every column histogram down by one row.
-        match (y + radius < height, y > radius) {
-            (true, true) => {
-                let (incoming, outgoing) = (row(y + radius), row(y - radius - 1));
-                for (x, (a, b)) in incoming
-                    .as_chunks::<CN>()
-                    .0
-                    .iter()
-                    .zip(outgoing.as_chunks::<CN>().0)
-                    .enumerate()
-                {
-                    if a[c] != b[c] {
-                        ct_bump(coarse, fine, columns, x, a[c], 1);
-                        ct_bump(coarse, fine, columns, x, b[c], u16::MAX);
-                    }
+        let y_i = y as i64;
+        let (incoming, outgoing) = (row(y_i + radius_i), row(y_i - radius_i - 1));
+        if incoming.as_ptr() != outgoing.as_ptr() {
+            for (x, (a, b)) in incoming
+                .as_chunks::<CN>()
+                .0
+                .iter()
+                .zip(outgoing.as_chunks::<CN>().0)
+                .enumerate()
+            {
+                if a[c] != b[c] {
+                    ct_bump(coarse, fine, columns, x, a[c], 1);
+                    ct_bump(coarse, fine, columns, x, b[c], u16::MAX);
                 }
             }
-            (true, false) => {
-                for (x, px) in row(y + radius).as_chunks::<CN>().0.iter().enumerate() {
-                    ct_bump(coarse, fine, columns, x, px[c], 1);
-                }
-            }
-            (false, true) => {
-                for (x, px) in row(y - radius - 1).as_chunks::<CN>().0.iter().enumerate() {
-                    ct_bump(coarse, fine, columns, x, px[c], u16::MAX);
-                }
-            }
-            (false, false) => {}
         }
 
-        let rows_in_window = (y + radius).min(height - 1) - y.saturating_sub(radius) + 1;
         let dst_offset = y * dst_stride + c;
 
-        // Kernel histogram. Columns are indexed locally: `lx = x - s0`.
+        // Kernel histogram over source columns [x - r, x + r].
         let mut kernel_coarse = [0u16; 16];
         let mut kernel_fine = [[0u16; 16]; 16];
-        // `kernel_fine[k]` covers local columns `[fine_end[k] - kernel, fine_end[k])`.
-        let mut fine_end = [0usize; 16];
+        // `kernel_fine[k]` holds the window centred on column `fine_at[k]`, if any.
+        let mut fine_at = [None::<i64>; 16];
 
-        let l0 = x0 - s0;
-        for column in coarse[l0.saturating_sub(radius)..(l0 + radius).min(columns)].iter() {
-            ct_add(&mut kernel_coarse, column);
+        let x0_i = x0 as i64;
+        for gx in x0_i - radius_i..=x0_i + radius_i {
+            ct_add(&mut kernel_coarse, &coarse[column(gx)]);
         }
 
         for x in x0..x1 {
-            let lx = x - s0;
-            if lx + radius < columns {
-                ct_add(&mut kernel_coarse, &coarse[lx + radius]);
+            let x_i = x as i64;
+            if x > x0 {
+                ct_add(&mut kernel_coarse, &coarse[column(x_i + radius_i)]);
+                ct_sub(&mut kernel_coarse, &coarse[column(x_i - radius_i - 1)]);
             }
-            if x > x0 && lx > radius {
-                ct_sub(&mut kernel_coarse, &coarse[lx - radius - 1]);
-            }
-            let columns_in_window = (x + radius).min(width - 1) - x.saturating_sub(radius) + 1;
-            let rank = (rows_in_window * columns_in_window / 2 + 1) as u16;
 
             // Coarse level: which 16-intensity segment holds the median.
             let mut below = 0u16;
@@ -365,26 +346,23 @@ fn median_ct_stripe<const CN: usize>(
 
             // Bring that fine segment up to this column: step it if it is close behind,
             // rebuild it from the column histograms otherwise.
-            let end = lx + radius + 1;
             let segment = &mut kernel_fine[k];
             let segment_columns = &fine[k * columns..(k + 1) * columns];
-            let behind = end - fine_end[k];
-            if fine_end[k] == 0 || 2 * behind >= kernel {
-                *segment = [0; 16];
-                for column in &segment_columns[lx.saturating_sub(radius)..end.min(columns)] {
-                    ct_add(segment, column);
-                }
-            } else {
-                for i in fine_end[k]..end {
-                    if i < columns {
-                        ct_add(segment, &segment_columns[i]);
+            match fine_at[k] {
+                Some(at) if 2 * (x_i - at) < kernel as i64 => {
+                    for p in at + 1..=x_i {
+                        ct_add(segment, &segment_columns[column(p + radius_i)]);
+                        ct_sub(segment, &segment_columns[column(p - radius_i - 1)]);
                     }
-                    if i >= kernel {
-                        ct_sub(segment, &segment_columns[i - kernel]);
+                }
+                _ => {
+                    *segment = [0; 16];
+                    for gx in x_i - radius_i..=x_i + radius_i {
+                        ct_add(segment, &segment_columns[column(gx)]);
                     }
                 }
             }
-            fine_end[k] = end;
+            fine_at[k] = Some(x_i);
 
             let mut sum = 0u16;
             let mut b = 15usize;
@@ -511,26 +489,32 @@ fn median_blur_impl_exec<const CN: usize>(
             if x == 0 {
                 init_histogram::<CN>(src, src_stride, y, width, height, radius, &mut histogram);
             } else {
-                remove_rgb_pixels::<CN>(
-                    src,
-                    src_stride,
-                    y as i64,
-                    x as i64 - radius as i64 - 1,
-                    width,
-                    height,
-                    radius,
-                    &mut histogram,
-                );
-                add_rgb_pixels::<CN>(
-                    src,
-                    src_stride,
-                    y as i64,
-                    x as i64 + radius as i64,
-                    width,
-                    height,
-                    radius,
-                    &mut histogram,
-                );
+                let (outgoing, incoming) = (x as i64 - radius as i64 - 1, x as i64 + radius as i64);
+                // Both clamp to the same edge column: the window does not change.
+                if outgoing.clamp(0, width as i64 - 1) != incoming.clamp(0, width as i64 - 1) {
+                    add_column::<CN>(
+                        src,
+                        src_stride,
+                        y as i64,
+                        outgoing,
+                        width,
+                        height,
+                        radius,
+                        -1,
+                        &mut histogram,
+                    );
+                    add_column::<CN>(
+                        src,
+                        src_stride,
+                        y as i64,
+                        incoming,
+                        width,
+                        height,
+                        radius,
+                        1,
+                        &mut histogram,
+                    );
+                }
             }
 
             let y_src_offset = y as usize * src_stride as usize;
@@ -748,16 +732,19 @@ mod tests {
             .collect()
     }
 
-    /// Window truncated at the borders, first value whose rank reaches `n / 2 + 1`.
-    fn truncated_reference(src: &[u8], w: usize, h: usize, n: usize, r: usize) -> Vec<u8> {
+    /// Full `(2r + 1)^2` window with replicated edges, its middle value.
+    fn replicated_reference(src: &[u8], w: usize, h: usize, n: usize, r: usize) -> Vec<u8> {
         let mut dst = vec![0u8; src.len()];
         let mut window = Vec::new();
+        let r = r as i64;
         for y in 0..h {
             for x in 0..w {
                 for c in 0..n {
                     window.clear();
-                    for sy in y.saturating_sub(r)..=(y + r).min(h - 1) {
-                        for sx in x.saturating_sub(r)..=(x + r).min(w - 1) {
+                    for dy in -r..=r {
+                        let sy = (y as i64 + dy).clamp(0, h as i64 - 1) as usize;
+                        for dx in -r..=r {
+                            let sx = (x as i64 + dx).clamp(0, w as i64 - 1) as usize;
                             window.push(src[(sy * w + sx) * n + c]);
                         }
                     }
@@ -771,7 +758,7 @@ mod tests {
 
     /// Radii above 3 always take the histogram paths, whatever the platform.
     #[test]
-    fn median_histogram_matches_truncated_reference() {
+    fn median_histogram_matches_replicated_reference() {
         for radius in [4u32, 5, 7, 10, 21, 127, 128] {
             for (width, height) in [(1u32, 1u32), (1, 9), (9, 1), (7, 5), (33, 17), (45, 26)] {
                 for cn in CHANNELS {
@@ -783,7 +770,7 @@ mod tests {
                             src.iter_mut().for_each(|v| *v = 120 + (*v >> 5));
                         }
                         let dst = run(&src, width, height, cn, radius);
-                        let expected = truncated_reference(
+                        let expected = replicated_reference(
                             &src,
                             width as usize,
                             height as usize,
@@ -809,7 +796,7 @@ mod tests {
             let src = pseudo_random((width * height) as usize * n, 77);
             for radius in [4u32, 9, 30] {
                 let expected =
-                    truncated_reference(&src, width as usize, height as usize, n, radius as usize);
+                    replicated_reference(&src, width as usize, height as usize, n, radius as usize);
                 assert_eq!(
                     run(&src, width, height, cn, radius),
                     expected,
@@ -831,18 +818,14 @@ mod tests {
         }
     }
 
-    /// The SIMD kernels used for radius 1..=3 replicate the border pixels.
+    /// Radius 1..=3 takes the SIMD sorting networks where available, the histogram otherwise;
+    /// both replicate the border pixels.
     #[cfg(any(
         all(target_arch = "aarch64", feature = "neon"),
         all(target_arch = "x86_64", feature = "avx")
     ))]
     #[test]
     fn median_simd_matches_clamped_reference() {
-        #[cfg(target_arch = "x86_64")]
-        if !std::arch::is_x86_feature_detected!("avx2") {
-            // Without AVX2 the histogram path is used, which handles borders differently.
-            return;
-        }
         fn pseudo_random(len: usize, seed: u32) -> Vec<u8> {
             let mut state = seed;
             (0..len)

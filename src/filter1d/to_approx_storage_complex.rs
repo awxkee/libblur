@@ -42,7 +42,7 @@ macro_rules! impl_to_approx_storage {
             #[inline(always)]
             fn to_c_approx_(self) -> $to {
                 ((self + (1 << (<$to>::Q - 1))) >> <$to>::Q)
-                    .max(<$from>::MIN.into())
+                    .min(<$to>::MAX.into())
                     .max(<$to>::MIN.into()) as $to
             }
         }

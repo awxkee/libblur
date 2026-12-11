@@ -503,7 +503,7 @@ pub(crate) fn fgn_horizontal_pass_neon_f32<const CN: usize>(
                     let arr_index = ((x + radius_64) & 1023) as usize;
                     let buf_ptr = buffer.get_unchecked(arr_index);
                     let stored = vld1q_f32(buf_ptr.as_ptr().cast());
-                    diffs = vfmaq_n_f32(diffs, stored, 3.);
+                    diffs = vfmaq_n_f32(diffs, stored, -3.);
                 }
 
                 let next_row_y = y * (stride as usize);

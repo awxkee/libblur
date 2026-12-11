@@ -41,7 +41,9 @@ use std::fmt::Debug;
 
 /// Performs 2D non-separable convolution on RGBA image using FFT.
 ///
-/// This method does convolution using spectrum multiplication via fft.
+/// This method does convolution using spectrum multiplication via fft. The kernel is applied
+/// the same way as in [crate::filter_2d] (correlation: it is not mirrored), so both give the
+/// same result and can be swapped for each other.
 ///
 /// # Arguments
 ///
@@ -162,7 +164,9 @@ where
 
 /// Performs 2D non-separable convolution on RGBA image using FFT with complex kernel.
 ///
-/// This method does convolution using spectrum multiplication via fft.
+/// This method does convolution using spectrum multiplication via fft. The kernel is applied
+/// the same way as in [crate::filter_2d] (correlation: it is not mirrored), so both give the
+/// same result and can be swapped for each other.
 ///
 /// # Arguments
 ///

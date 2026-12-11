@@ -173,15 +173,15 @@ impl<const CN: usize, const FMA: bool> HorizontalExecutionUnit<CN, FMA> {
 
                         diffs0 = _mm256_add_ps(
                             diffs0,
-                            _mm256_opt_fnmlaf_ps::<FMA>(a_s0, d_s0, v_double),
+                            _mm256_opt_fnmlaf_ps::<FMA>(d_s0, a_s0, v_double),
                         );
                         diffs1 = _mm256_add_ps(
                             diffs1,
-                            _mm256_opt_fnmlaf_ps::<FMA>(a_s1, d_s1, v_double),
+                            _mm256_opt_fnmlaf_ps::<FMA>(d_s1, a_s1, v_double),
                         );
                         diffs2 = _mm256_add_ps(
                             diffs2,
-                            _mm256_opt_fnmlaf_ps::<FMA>(a_s2, d_s2, v_double),
+                            _mm256_opt_fnmlaf_ps::<FMA>(d_s2, a_s2, v_double),
                         );
                     } else if x + radius_64 >= 0 {
                         let arr_index = (x & 1023) as usize;
@@ -396,8 +396,8 @@ impl<const CN: usize, const FMA: bool> VerticalExecutionUnit<CN, FMA> {
                 let current_px1 = (xx + 1) * CN;
                 let current_px2 = (xx + 2) * CN;
                 let current_px3 = (xx + 3) * CN;
-                let current_px4 = (xx + 3) * CN;
-                let current_px5 = (xx + 3) * CN;
+                let current_px4 = (xx + 4) * CN;
+                let current_px5 = (xx + 5) * CN;
 
                 let start_y = 0 - 2 * radius as i64;
                 for y in start_y..height_wide {
@@ -438,15 +438,15 @@ impl<const CN: usize, const FMA: bool> VerticalExecutionUnit<CN, FMA> {
 
                         diffs0 = _mm256_add_ps(
                             diffs0,
-                            _mm256_opt_fnmlaf_ps::<FMA>(a_s0, d_s0, v_double),
+                            _mm256_opt_fnmlaf_ps::<FMA>(d_s0, a_s0, v_double),
                         );
                         diffs1 = _mm256_add_ps(
                             diffs1,
-                            _mm256_opt_fnmlaf_ps::<FMA>(a_s1, d_s1, v_double),
+                            _mm256_opt_fnmlaf_ps::<FMA>(d_s1, a_s1, v_double),
                         );
                         diffs2 = _mm256_add_ps(
                             diffs2,
-                            _mm256_opt_fnmlaf_ps::<FMA>(a_s2, d_s2, v_double),
+                            _mm256_opt_fnmlaf_ps::<FMA>(d_s2, a_s2, v_double),
                         );
                     } else if y + radius_64 >= 0 {
                         let arr_index = (y & 1023) as usize;

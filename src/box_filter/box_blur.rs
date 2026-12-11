@@ -1011,8 +1011,11 @@ where
                             }
                         }
                     } else {
-                        for src_y in 0..=half_kernel {
-                            let s_y = (src_y as i64 + source_y as i64 - half_kernel as i64 - 1)
+                        // Slots 0..half_kernel hold the rows above the tile,
+                        // source_y - half_kernel ..= source_y - 1; the loop below
+                        // writes row source_y into slot half_kernel.
+                        for src_y in 0..half_kernel {
+                            let s_y = (src_y as i64 + source_y as i64 - half_kernel as i64)
                                 .clamp(0, height as i64 - 1)
                                 as usize;
 

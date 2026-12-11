@@ -97,11 +97,13 @@ impl BuildRowHandlerBInter<u8, i32> for u8 {
         is_kernel_symmetric: bool,
         kernel: &[i32],
     ) -> Option<Arc<dyn ResolveRowHandlerBInter<u8> + Send + Sync>> {
-        if !is_kernel_symmetric {
+        if !is_kernel_symmetric
+            || !crate::filter1d::filter_1d_column_handler_approx::q15_i16_safe(kernel)
+        {
             return None;
         }
 
-        let _all_positive = kernel.iter().all(|&x| x > 0);
+        let _all_positive = crate::filter1d::filter_1d_column_handler_approx::q07_eligible(kernel);
 
         #[cfg(all(target_arch = "x86_64", feature = "avx512"))]
         if std::arch::is_x86_feature_detected!("avx512bw") {
