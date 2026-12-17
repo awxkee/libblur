@@ -229,6 +229,11 @@ impl Default for Scalar {
     }
 }
 
+/// Indexes the border constant by channel.
+///
+/// Channels past the fourth take the fourth value, so a filter with more
+/// than four channels under [EdgeMode::Constant] has a constant for each,
+/// and [Scalar::dup] fills every channel.
 impl Index<usize> for Scalar {
     type Output = f64;
     fn index(&self, index: usize) -> &Self::Output {
@@ -236,10 +241,7 @@ impl Index<usize> for Scalar {
             0 => &self.v0,
             1 => &self.v1,
             2 => &self.v2,
-            3 => &self.v3,
-            _ => {
-                unimplemented!("Index out of bounds: {}", index);
-            }
+            _ => &self.v3,
         }
     }
 }
