@@ -75,29 +75,29 @@ O(R) complexity.
 libblur::gaussian_blur( & bytes, src_stride, &mut dst_bytes, dst_stride, width, height, kernel_size, sigma, FastBlurChannels::Channels3, GaussianPreciseLevel::EXACT);
 ```
 
-Example comparison time for blurring image 3000x4000 RGB 8-bit in multithreaded mode with 151 kernel size.
+Example comparison time for blurring image 3000x4000 RGB 8-bit in multithreaded mode with 155 kernel size.
 
 |                     | Time(NEON) | Time(AVX) | 
 |---------------------|:----------:|:---------:| 
-| libblur(Exact)      |  49.40ms   |  43.41ms  | 
-| libblur(FixedPoint) |  26.68ms   |  30.72ms  | 
-| OpenCV              |  180.56ms  | 182.44ms  | 
+| libblur(Exact)      |  49.12ms   |  43.41ms  | 
+| libblur(FixedPoint) |  24.16ms   |  30.72ms  | 
+| OpenCV              |  178.47ms  | 182.44ms  | 
 
-Example comparison time for blurring image 2828x4242 RGBA 8-bit in multithreaded mode with 151 kernel size.
+Example comparison time for blurring image 2828x4242 RGBA 8-bit in multithreaded mode with 155 kernel size.
 
 |                     | time(NEON) | Time(AVX) |
 |---------------------|:----------:|:---------:|
-| libblur(Exact)      |  65.13ms   |  51.40ms  |
-| libblur(FixedPoint) |  33.99ms   |  38.91ms  |
-| OpenCV              |  134.60ms  | 185.30ms  |
+| libblur(Exact)      |  66.14ms   |  51.40ms  |
+| libblur(FixedPoint) |  33.25ms   |  38.91ms  |
+| OpenCV              |  248.48ms  | 185.30ms  |
 
-Example comparison time for blurring image 3000x4000 single plane 8-bit in multithreaded mode with 151 kernel size.
+Example comparison time for blurring image 3000x4000 single plane 8-bit in multithreaded mode with 155 kernel size.
 
 |                     | time(NEON) | Time(SSE/AVX) |
 |---------------------|:----------:|:-------------:|
-| libblur(Exact)      |  17.59ms   |    15.51ms    |
-| libblur(FixedPoint) |   8.50ms   |    11.45ms    |
-| OpenCV              |  74.73ms   |    64.20ms    |
+| libblur(Exact)      |  16.08ms   |    15.51ms    |
+| libblur(FixedPoint) |   8.16ms   |    11.45ms    |
+| OpenCV              |  74.77ms   |    64.20ms    |
 
 ### Stack blur
 
@@ -117,15 +117,15 @@ Example comparison time for blurring image 3000x4000 RGB 8-bit in multithreaded 
 
 |         | time(NEON) | time(SSE) |
 |---------|:----------:|:---------:|
-| libblur |   4.95ms   |  5.30ms   |
-| OpenCV  |   8.43ms   |  10.36ms  |
+| libblur |   3.02ms   |  5.30ms   |
+| OpenCV  |   7.62ms   |  10.36ms  |
 
 Example comparison time for blurring image 2828x4242 RGBA 8-bit in multithreaded mode with 77 radius.
 
 |         | time(NEON) | time(SSE) |
 |---------|:----------:|:---------:|
-| libblur |   4.97ms   |  5.48ms   |
-| OpenCV  |   8.00ms   |  8.55ms   |
+| libblur |   4.02ms   |  5.48ms   |
+| OpenCV  |   9.85ms   |  8.55ms   |
 
 ### Fast gaussian
 
@@ -147,14 +147,14 @@ Example comparison time for blurring image 3000x4000 RGB 8-bit in multithreaded 
 
 |         | time(NEON) | time(SSE) | 
 |---------|:----------:|:---------:| 
-| libblur |   5.72ms   |  6.42ms   | 
+| libblur |   2.82ms   |  6.42ms   | 
 | OpenCV  |     -      |     -     | 
 
 Example comparison time for blurring image 2828x4242 RGBA 8-bit in multithreaded mode with 77 radius.
 
 |         | time(NEON) | time(SSE) |
 |---------|:----------:|:---------:|
-| libblur |   5.49ms   |  5.77ms   |
+| libblur |   3.41ms   |  5.77ms   |
 | OpenCV  |     --     |    --     |
 
 ### Fast gaussian next
@@ -169,7 +169,7 @@ let mut dst_image = BlurImageMut::borrow(&mut src_bytes, dyn_image.width(), dyn_
 libblur::fast_gaussian_next(&mut dst_image, 10, ThreadingPolicy::Single, EdgeMode::Wrap).unwrap();
 ```
 
-Example comparison time for blurring image 2828x4242 RGBA 8-bit in multithreaded mode with 35 radius.
+Example comparison time for blurring image 2828x4242 RGBA 8-bit in multithreaded mode with 77 radius.
 
 |         | time(NEON) | time(SSE) |
 |---------|:----------:|:---------:| 
@@ -180,7 +180,7 @@ Example comparison time for blurring image 3000x4000 RGB 8-bit in multithreaded 
 
 |         | time(NEON) | time(SSE) |
 |---------|:----------:|:---------:|
-| libblur |   4.71ms   |  6.15ms   |
+| libblur |   3.67ms   |  6.15ms   |
 | OpenCV  |     -      |     -     |
 
 ### Tent blur
@@ -269,26 +269,26 @@ let mut dst_image = BlurImageMut::default();
 libblur::box_blur(&image, &mut dst_image,10, ThreadingPolicy::Single).unwrap();
 ```
 
-Example comparison time for blurring image 3000x4000 RGB 8-bit in multithreaded mode with 77 radius.
+Example comparison time for blurring image 3000x4000 RGB 8-bit in multithreaded mode with 35 kernel size.
 
 |         | time(NEON) | time(SSE) |
 |---------|:----------:|:---------:|
-| libblur |   3.71ms   |  6.08ms   |
-| OpenCV  |  15.73ms   |  43.59ms  |
+| libblur |   2.81ms   |  6.08ms   |
+| OpenCV  |  12.95ms   |  43.59ms  |
 
-Example comparison time for blurring image 2828x4242 RGBA 8-bit in multithreaded mode with 77 radius.
+Example comparison time for blurring image 2828x4242 RGBA 8-bit in multithreaded mode with 77 kernel size.
 
 |         | Time(NEON) | Time(SSE) |
 |---------|:----------:|:---------:|
-| libblur |   3.56ms   |  6.16ms   |
-| OpenCV  |  15.77ms   |  31.29ms  |
+| libblur |   3.45ms   |  6.16ms   |
+| OpenCV  |  15.06ms   |  31.29ms  |
 
 Example comparison time for blurring image 2828x4242 RGBA 8-bit in single-thread mode with 15 radius on MacOS.
 
 |                  | Time(NEON) |
 |------------------|:----------:|
-| libblur          |  11.46ms   |
-| Apple Accelerate |  11.65ms   |
+| libblur          |  11.60ms   |
+| Apple Accelerate |  11.61ms   |
 
 ### Fast bilateral blur
 

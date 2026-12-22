@@ -259,9 +259,19 @@ pub fn criterion_benchmark(c: &mut Criterion) {
         })
     });
 
-    let src = imread(
+    let src_bgr = imread(
         &find_file("../assets/test_image_4.png", false, false).unwrap(),
         IMREAD_COLOR,
+    )
+    .unwrap();
+    // four channels, as libblur's RGBA runs
+    let mut src = Mat::default();
+    opencv::imgproc::cvt_color(
+        &src_bgr,
+        &mut src,
+        opencv::imgproc::COLOR_BGR2BGRA,
+        0,
+        opencv::core::AlgorithmHint::ALGO_HINT_DEFAULT,
     )
     .unwrap();
     c.bench_function("OpenCV: RGBA box blur", |b| {
