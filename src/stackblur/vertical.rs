@@ -27,7 +27,7 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 use crate::primitives::PrimitiveCast;
-use crate::stackblur::sliding_window::SlidingWindow;
+use crate::stackblur::rows::{RowsKernel, blur_rows};
 use crate::stackblur::stack_blur_pass::StackBlurWorkingPass;
 use crate::unsafe_slice::UnsafeSlice;
 use std::marker::PhantomData;
@@ -45,6 +45,154 @@ impl<T, J, F, const CN: usize> Default for VerticalStackBlurPass<T, J, F, CN> {
             _phantom_t: Default::default(),
             _phantom_j: Default::default(),
             _phantom_f: Default::default(),
+        }
+    }
+}
+
+/// Row-by-row vertical pass for any sample type: the sums are `J`, the stack
+/// keeps the samples as they are, and a sum becomes a sample through `f32`.
+pub(crate) struct ScalarRows<T, J> {
+    radius: u32,
+    scale: f32,
+    sums: Vec<J>,
+    sum_in: Vec<J>,
+    sum_out: Vec<J>,
+    stack: Vec<T>,
+}
+
+/// One row of [ScalarRows]. Separate slices, so the loop can be vectorized.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn scalar_step<T, J>(
+    dst: &mut [T],
+    next: &[T],
+    src: &[T],
+    sums: &mut [J],
+    sum_in: &mut [J],
+    sum_out: &mut [J],
+    slot: &mut [T],
+    scale: f32,
+) where
+    J: Copy + AddAssign<J> + SubAssign + PrimitiveCast<f32> + PrimitiveCast<T>,
+    T: Copy + PrimitiveCast<J>,
+    f32: PrimitiveCast<J>,
+{
+    let n = dst.len();
+    let (next, src, slot) = (&next[..n], &src[..n], &mut slot[..n]);
+    let (sums, sum_in, sum_out) = (&mut sums[..n], &mut sum_in[..n], &mut sum_out[..n]);
+    for c in 0..n {
+        let sum_f32: f32 = sums[c].cast_();
+        let blurred: J = (sum_f32 * scale).cast_();
+        dst[c] = blurred.cast_();
+
+        sums[c] -= sum_out[c];
+        sum_out[c] -= slot[c].cast_();
+
+        let px: J = src[c].cast_();
+        sum_in[c] += px;
+        sums[c] += sum_in[c];
+
+        let center = next[c];
+        slot[c] = center;
+        let center: J = center.cast_();
+        sum_out[c] += center;
+        sum_in[c] -= center;
+    }
+}
+
+impl<T, J> RowsKernel<T> for ScalarRows<T, J>
+where
+    J: Copy
+        + 'static
+        + AddAssign<J>
+        + Mul<Output = J>
+        + SubAssign
+        + PrimitiveCast<f32>
+        + PrimitiveCast<T>
+        + Default,
+    T: Copy + PrimitiveCast<J> + Default,
+    u32: PrimitiveCast<J>,
+    f32: PrimitiveCast<J>,
+{
+    const BLOCK: usize = 1;
+
+    fn state_per_element(radius: u32) -> usize {
+        3 * size_of::<J>() + (radius as usize + 1) * size_of::<T>()
+    }
+
+    fn new(radius: u32, n: usize) -> Self {
+        ScalarRows {
+            radius,
+            scale: 1. / ((radius as f32 + 1.) * (radius as f32 + 1.)),
+            sums: vec![J::default(); n],
+            sum_in: vec![J::default(); n],
+            sum_out: vec![J::default(); n],
+            stack: vec![T::default(); crate::util::state_len(n, radius as usize + 1)],
+        }
+    }
+
+    unsafe fn first(&mut self, row: *const T, n: usize) {
+        let row = unsafe { std::slice::from_raw_parts(row, n) };
+        let radius = self.radius;
+        for slot in self.stack[..(radius as usize + 1) * n].chunks_exact_mut(n) {
+            slot.copy_from_slice(row);
+        }
+        let (sums, sum_in, sum_out) = (
+            &mut self.sums[..n],
+            &mut self.sum_in[..n],
+            &mut self.sum_out[..n],
+        );
+        sums.fill(J::default());
+        sum_in.fill(J::default());
+        sum_out.fill(J::default());
+        // added one weight at a time, as a float sum depends on the order
+        for i in 0..=radius {
+            let weight: J = (i + 1).cast_();
+            for c in 0..n {
+                let px: J = row[c].cast_();
+                sums[c] += px * weight;
+                sum_out[c] += px;
+            }
+        }
+    }
+
+    unsafe fn lead(&mut self, i: u32, row: *const T, n: usize) {
+        let row = unsafe { std::slice::from_raw_parts(row, n) };
+        let (sums, sum_in) = (&mut self.sums[..n], &mut self.sum_in[..n]);
+        let weight: J = (self.radius + 1 - i).cast_();
+        for c in 0..n {
+            let px: J = row[c].cast_();
+            sums[c] += px * weight;
+            sum_in[c] += px;
+        }
+    }
+
+    unsafe fn step(&mut self, dst: *mut T, next: *const T, src: *const T, slot: usize, n: usize) {
+        let (dst, next, src) = unsafe {
+            (
+                std::slice::from_raw_parts_mut(dst, n),
+                std::slice::from_raw_parts(next, n),
+                std::slice::from_raw_parts(src, n),
+            )
+        };
+        scalar_step(
+            dst,
+            next,
+            src,
+            &mut self.sums,
+            &mut self.sum_in,
+            &mut self.sum_out,
+            &mut self.stack[slot * n..][..n],
+            self.scale,
+        );
+    }
+
+    unsafe fn last(&mut self, dst: *mut T, n: usize) {
+        let dst = unsafe { std::slice::from_raw_parts_mut(dst, n) };
+        for (dst, &sum) in dst.iter_mut().zip(self.sums.iter()) {
+            let sum_f32: f32 = sum.cast_();
+            let blurred: J = (sum_f32 * self.scale).cast_();
+            *dst = blurred.cast_();
         }
     }
 }
@@ -79,105 +227,16 @@ where
         thread: usize,
         total_threads: usize,
     ) {
-        let div = ((radius * 2) + 1) as usize;
-        let mut _yp;
-        let mut sp;
-        let mut stack_start;
-        let mut stacks = vec![SlidingWindow::<CN, J>::new(); div];
-
-        let mut sum: SlidingWindow<CN, J>;
-        let mut sum_in: SlidingWindow<CN, J>;
-        let mut sum_out: SlidingWindow<CN, J>;
-
-        let hm = height - 1;
-        let div = (radius * 2) + 1;
-
-        let mut src_ptr;
-        let mut dst_ptr;
-
         let min_x = thread * width as usize / total_threads;
         let max_x = (thread + 1) * width as usize / total_threads;
-
-        let mul_value = (1. / ((radius as f32 + 1.) * (radius as f32 + 1.))).cast_();
-
-        for x in min_x..max_x {
-            sum = SlidingWindow::default();
-            sum_in = SlidingWindow::default();
-            sum_out = SlidingWindow::default();
-
-            src_ptr = CN * x;
-
-            let src = SlidingWindow::from_store(pixels, src_ptr);
-
-            for i in 0..=radius {
-                unsafe { *stacks.get_unchecked_mut(i as usize) = src }
-
-                let ji = (i + 1).cast_();
-                sum += src * ji;
-                sum_out += src;
-            }
-
-            for i in 1..=radius {
-                if i <= hm {
-                    src_ptr += stride as usize;
-                }
-
-                let src = SlidingWindow::from_store(pixels, src_ptr);
-
-                unsafe { *stacks.get_unchecked_mut((i + radius) as usize) = src };
-
-                let rji = (radius + 1 - i).cast_();
-                sum += src * rji;
-                sum_in += src;
-            }
-
-            sp = radius;
-            _yp = radius;
-            if _yp > hm {
-                _yp = hm;
-            }
-            src_ptr = CN * x + _yp as usize * stride as usize;
-            dst_ptr = CN * x;
-            for _ in 0..height {
-                let sum_intermediate: SlidingWindow<CN, f32> = sum.cast();
-                let finalized: SlidingWindow<CN, J> = (sum_intermediate * mul_value).cast();
-                finalized.to_store(pixels, dst_ptr);
-
-                dst_ptr += stride as usize;
-
-                sum -= sum_out;
-
-                stack_start = sp + div - radius;
-                if stack_start >= div {
-                    stack_start -= div;
-                }
-                let stack_ptr = unsafe { &mut *stacks.get_unchecked_mut(stack_start as usize) };
-
-                sum_out -= *stack_ptr;
-
-                if _yp < hm {
-                    src_ptr += stride as usize; // stride
-                    _yp += 1;
-                }
-
-                let src = SlidingWindow::from_store(pixels, src_ptr);
-
-                *stack_ptr = src;
-
-                sum_in += src;
-                sum += sum_in;
-
-                sp += 1;
-
-                if sp >= div {
-                    sp = 0;
-                }
-                let stack_ptr = unsafe { &mut *stacks.get_unchecked_mut(sp as usize) };
-
-                sum_out += *stack_ptr;
-                sum_in -= *stack_ptr;
-            }
-        }
+        blur_rows::<T, ScalarRows<T, J>>(
+            pixels,
+            stride as usize,
+            height,
+            radius,
+            min_x * CN,
+            max_x * CN,
+        );
     }
 }
 
@@ -213,5 +272,37 @@ where
         unsafe {
             self.pass_impl(pixels, stride, width, height, radius, thread, total_threads);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stackblur::rows::testing::{check_float, check_integer};
+
+    fn scale(radius: u32) -> f32 {
+        1. / ((radius as f32 + 1.) * (radius as f32 + 1.))
+    }
+
+    #[test]
+    fn integer_sums_are_exact_and_truncated() {
+        check_integer::<u8, ScalarRows<u8, i32>>(
+            |v| v as u8,
+            |sum, radius| (sum as f32 * scale(radius)) as u8,
+        );
+        check_integer::<u16, ScalarRows<u16, i32>>(
+            |v| v as u16 >> 4,
+            |sum, radius| (sum as f32 * scale(radius)) as u16,
+        );
+        check_integer::<u16, ScalarRows<u16, i64>>(
+            |v| v as u16,
+            |sum, radius| (sum as f32 * scale(radius)) as u16,
+        );
+    }
+
+    #[test]
+    fn f32_matches_the_column_loop() {
+        let sample = |v: u32| (v % 2048) as f32 / 1024. - 0.5;
+        check_float::<f32, ScalarRows<f32, f32>>(false, sample, |v| v, |v| v);
     }
 }

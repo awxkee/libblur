@@ -36,20 +36,20 @@ mod fast_gaussian_next_u16_large;
 mod fast_gaussian_u16;
 mod median;
 mod pack;
+mod row_simd;
 mod utils;
 mod v_load;
 mod v_store;
 
-pub(crate) use fast_gaussian::{fg_horizontal_pass_sse_u8, fg_vertical_pass_avx_u8};
-pub(crate) use fast_gaussian_f32::{fg_horizontal_pass_avx_f32, fg_vertical_pass_avx_f32};
-pub(crate) use fast_gaussian_next::{fgn_horizontal_pass_avx2_u8, fgn_vertical_pass_avx_u8};
-pub(crate) use fast_gaussian_next_f32::{fgn_horizontal_pass_avx_f32, fgn_vertical_pass_avx_f32};
-pub(crate) use fast_gaussian_next_u16::{fgn_horizontal_pass_avx_u16, fgn_vertical_pass_avx_u16};
-pub(crate) use fast_gaussian_next_u16_large::{
-    fgn_horizontal_pass_avx_u16_large, fgn_vertical_pass_avx_u16_large,
-};
-pub(crate) use fast_gaussian_u16::{fg_horizontal_pass_avx_u16, fg_vertical_pass_avx_u16};
+pub(crate) use fast_gaussian::fg_horizontal_pass_sse_u8;
+pub(crate) use fast_gaussian_f32::fg_horizontal_pass_avx_f32;
+pub(crate) use fast_gaussian_next::fgn_horizontal_pass_avx2_u8;
+pub(crate) use fast_gaussian_next_f32::fgn_horizontal_pass_avx_f32;
+pub(crate) use fast_gaussian_next_u16::fgn_horizontal_pass_avx_u16;
+pub(crate) use fast_gaussian_next_u16_large::fgn_horizontal_pass_avx_u16_large;
+pub(crate) use fast_gaussian_u16::fg_horizontal_pass_avx_u16;
 pub(crate) use median::{avx_median_blur_3x3, avx_median_blur_5x5, avx_median_blur_7x7};
 pub(crate) use pack::*;
+pub(crate) use row_simd::{Avx2, Avx2Fma};
 pub(crate) use v_load::*;
 pub(crate) use v_store::*;

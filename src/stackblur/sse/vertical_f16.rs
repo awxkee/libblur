@@ -27,6 +27,8 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 use crate::sse::{load_f32_f16, store_f32_f16};
+use crate::stackblur::rows::blur_rows;
+use crate::stackblur::sse::rows_float::SseRowsFloat;
 use crate::stackblur::stack_blur_pass::StackBlurWorkingPass;
 use crate::unsafe_slice::UnsafeSlice;
 use core::f16;
@@ -72,6 +74,16 @@ impl<const CN: usize> VerticalSseStackBlurPassFloat16<CN> {
 
             let min_x = thread * width as usize / total_threads;
             let max_x = (thread + 1) * width as usize / total_threads;
+
+            // Whole vectors go row by row; the column loop below takes the pixels left.
+            let min_x = blur_rows::<f16, SseRowsFloat<f16, CN>>(
+                pixels,
+                stride as usize,
+                height,
+                radius,
+                min_x * CN,
+                max_x * CN,
+            ) / CN;
 
             for x in min_x..max_x {
                 let mut sums = _mm_setzero_ps();

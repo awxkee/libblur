@@ -154,7 +154,7 @@ pub(crate) fn filter_2d_fft_real_impl<T, F>(
     kernel_shape: KernelShape,
     edge_modes: EdgeMode2D,
     border_constant: Scalar,
-    thread_count: usize,
+    pool: &novtb::ThreadPool,
 ) -> Result<(), BlurError>
 where
     T: AsPrimitive<F> + Copy + Default + Send + Sync + Default + Debug,
@@ -197,7 +197,7 @@ where
         let convolver = FftConvolve {
             border_constant: border_constant.v0.as_(),
             edge_mode: edge_modes,
-            thread_count,
+            pool,
             block_cols: block_size_x,
             block_rows: block_size_y,
         };
@@ -251,7 +251,7 @@ where
 
     let mut kernel_arena = vec![F::default(); best_height * best_width];
 
-    // The kernel goes in mirrored around its centre, so the spectrum product gives correlation,
+    // The kernel goes in mirrored around its center, so the spectrum product gives correlation,
     // `dst(y, x) = sum k(i, j) * src(y + i - kh / 2, x + j - kw / 2)`, as `filter_2d` does.
     let shift_x = kernel_width as isize / 2;
     let shift_y = kernel_height as isize / 2;
@@ -287,8 +287,8 @@ where
     let complex_plane_size = ((best_width / 2) + 1) * best_height;
     let complex_plane_height = best_height;
 
-    let fft_2d_r2c = F::make_r2c_executor(best_width, best_height, thread_count)?;
-    let fft_2d_c2r = F::make_c2r_executor(best_width, best_height, thread_count)?;
+    let fft_2d_r2c = F::make_r2c_executor(best_width, best_height, pool.thread_count())?;
+    let fft_2d_c2r = F::make_c2r_executor(best_width, best_height, pool.thread_count())?;
 
     let mut scratch =
         vec![Complex::<F>::default(); fft_2d_r2c.scratch_length().max(fft_2d_c2r.scratch_length())];

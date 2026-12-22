@@ -57,6 +57,8 @@ mod filter_row_complex_q;
 mod filter_row_symmetric;
 mod filter_row_symmetric_approx;
 mod filter_scan;
+#[cfg(test)]
+mod multi_row_tests;
 #[cfg(all(target_arch = "aarch64", feature = "neon"))]
 pub(crate) mod neon;
 mod row_handler_small_approx;

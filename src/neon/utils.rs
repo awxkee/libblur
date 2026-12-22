@@ -34,12 +34,30 @@ use core::f16;
 use std::arch::aarch64::*;
 
 #[inline(always)]
-pub unsafe fn load_u8_s32_fast<const CN: usize>(ptr: *const u8) -> int32x4_t {
+pub(crate) unsafe fn load_u8_s32_fast<const CN: usize>(ptr: *const u8) -> int32x4_t {
     unsafe { vreinterpretq_s32_u32(load_u8_u32_fast::<CN>(ptr)) }
 }
 
+/// [load_u8_s32_fast] for a pixel that has another pixel after it in its row: a
+/// 3 channel pixel is read as 4 bytes, so the 4th lane holds the next pixel's
+/// first byte, not zero.
+///
+/// # Safety
+///
+/// For `CN == 3` the pointer must be valid for reading 4 bytes.
 #[inline(always)]
-pub unsafe fn store_f32<const CN: usize>(dst_ptr: *mut f32, regi: float32x4_t) {
+pub(crate) unsafe fn load_u8_s32_fast_wide<const CN: usize>(ptr: *const u8) -> int32x4_t {
+    unsafe {
+        if CN == 3 {
+            load_u8_s32_fast::<4>(ptr)
+        } else {
+            load_u8_s32_fast::<CN>(ptr)
+        }
+    }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn store_f32<const CN: usize>(dst_ptr: *mut f32, regi: float32x4_t) {
     unsafe {
         if CN == 4 {
             vst1q_f32(dst_ptr, regi);
@@ -54,8 +72,26 @@ pub unsafe fn store_f32<const CN: usize>(dst_ptr: *mut f32, regi: float32x4_t) {
     }
 }
 
+/// [store_f32] for a pixel that has another pixel after it in its row: a 3
+/// channel pixel is written as 4 values, the 4th landing on the next pixel's
+/// first one, which the caller must write after this.
+///
+/// # Safety
+///
+/// For `CN == 3` the pointer must be valid for writing 4 values.
 #[inline(always)]
-pub unsafe fn store_u8_s32<const CN: usize>(dst_ptr: *mut u8, regi: int32x4_t) {
+pub(crate) unsafe fn store_f32_wide<const CN: usize>(dst_ptr: *mut f32, regi: float32x4_t) {
+    unsafe {
+        if CN == 3 {
+            vst1q_f32(dst_ptr, regi)
+        } else {
+            store_f32::<CN>(dst_ptr, regi)
+        }
+    }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn store_u8_s32<const CN: usize>(dst_ptr: *mut u8, regi: int32x4_t) {
     unsafe {
         let s16 = vqmovun_s32(regi);
         let u16_f = vcombine_u16(s16, s16);
@@ -69,6 +105,25 @@ pub unsafe fn store_u8_s32<const CN: usize>(dst_ptr: *mut u8, regi: int32x4_t) {
             vst1_lane_u16::<0>(dst_ptr as *mut u16, vreinterpret_u16_u8(v8));
         } else {
             vst1_lane_u8::<0>(dst_ptr, v8);
+        }
+    }
+}
+
+/// [store_u8_s32] for a pixel that has another pixel after it in its row: a 3
+/// channel pixel is written as 4 bytes, the 4th landing on the next pixel's
+/// first one, which the caller must write after this.
+///
+/// # Safety
+///
+/// For `CN == 3` the pointer must be valid for writing 4 bytes.
+#[cfg(feature = "rdm")]
+#[inline(always)]
+pub(crate) unsafe fn store_u8_s32_wide<const CN: usize>(dst_ptr: *mut u8, regi: int32x4_t) {
+    unsafe {
+        if CN == 3 {
+            store_u8_s32::<4>(dst_ptr, regi)
+        } else {
+            store_u8_s32::<CN>(dst_ptr, regi)
         }
     }
 }
@@ -119,6 +174,27 @@ pub unsafe fn store_u8_s32_x4<const CN: usize>(
     }
 }
 
+/// [store_u8_s32_x4] for pixels that each have another pixel after them in their
+/// row: a 3 channel pixel is written as 4 bytes, the 4th landing on the next
+/// pixel's first byte, which the caller must write after this.
+///
+/// # Safety
+///
+/// For `CN == 3` each pointer must be valid for writing 4 bytes.
+#[inline(always)]
+pub(crate) unsafe fn store_u8_s32_x4_wide<const CN: usize>(
+    dst_ptr: (*mut u8, *mut u8, *mut u8, *mut u8),
+    regi: int32x4x4_t,
+) {
+    unsafe {
+        if CN == 3 {
+            store_u8_s32_x4::<4>(dst_ptr, regi)
+        } else {
+            store_u8_s32_x4::<CN>(dst_ptr, regi)
+        }
+    }
+}
+
 #[allow(dead_code)]
 /// Packs one pixel from each of 4 rows into a single vector, row `k` at bytes `k * 4..k * 4 + CN`,
 /// unused bytes are zero.
@@ -160,6 +236,26 @@ pub(crate) unsafe fn load_u8_rows_x4<const CN: usize>(
             v = vld1q_lane_u8::<8>(ptr.2, v);
             v = vld1q_lane_u8::<12>(ptr.3, v);
             v
+        }
+    }
+}
+
+/// [load_u8_rows_x4] for pixels that each have another pixel after them in their
+/// row: a 3 channel pixel is read as 4 bytes, so byte `k * 4 + 3` holds the next
+/// pixel's first byte, not zero. Other channel counts are read as they are.
+///
+/// # Safety
+///
+/// For `CN == 3` each pointer must be valid for reading 4 bytes.
+#[inline(always)]
+pub(crate) unsafe fn load_u8_rows_x4_wide<const CN: usize>(
+    ptr: (*const u8, *const u8, *const u8, *const u8),
+) -> uint8x16_t {
+    unsafe {
+        if CN == 3 {
+            load_u8_rows_x4::<4>(ptr)
+        } else {
+            load_u8_rows_x4::<CN>(ptr)
         }
     }
 }
@@ -209,8 +305,30 @@ pub(crate) unsafe fn store_u8_rows_x4<const CN: usize>(
     }
 }
 
+/// [store_u8_rows_x4] for pixels that each have another pixel after them in their
+/// row: a 3 channel pixel is written as 4 bytes, the 4th landing on the next
+/// pixel's first byte, which the caller must write after this.
+///
+/// # Safety
+///
+/// For `CN == 3` each pointer must be valid for writing 4 bytes.
 #[inline(always)]
-pub unsafe fn store_u8_s32_x5<const CN: usize>(
+pub(crate) unsafe fn store_u8_rows_x4_wide<const CN: usize>(
+    dst_ptr: (*mut u8, *mut u8, *mut u8, *mut u8),
+    regi: int32x4x4_t,
+) {
+    unsafe {
+        if CN == 3 {
+            store_u8_rows_x4::<4>(dst_ptr, regi)
+        } else {
+            store_u8_rows_x4::<CN>(dst_ptr, regi)
+        }
+    }
+}
+
+#[cfg(feature = "rdm")]
+#[inline(always)]
+pub(crate) unsafe fn store_u8_s32_x5<const CN: usize>(
     dst_ptr: (*mut u8, *mut u8, *mut u8, *mut u8, *mut u8),
     regi: int32x4x4_t,
     add: int32x4_t,
@@ -264,8 +382,31 @@ pub unsafe fn store_u8_s32_x5<const CN: usize>(
     }
 }
 
+/// [store_u8_s32_x5] for pixels that each have another pixel after them in their
+/// row: a 3 channel pixel is written as 4 bytes, the 4th landing on the next
+/// pixel's first byte, which the caller must write after this.
+///
+/// # Safety
+///
+/// For `CN == 3` each pointer must be valid for writing 4 bytes.
+#[cfg(feature = "rdm")]
 #[inline(always)]
-pub unsafe fn store_u8_u32<const CN: usize>(dst_ptr: *mut u8, regi: uint32x4_t) {
+pub(crate) unsafe fn store_u8_s32_x5_wide<const CN: usize>(
+    dst_ptr: (*mut u8, *mut u8, *mut u8, *mut u8, *mut u8),
+    regi: int32x4x4_t,
+    add: int32x4_t,
+) {
+    unsafe {
+        if CN == 3 {
+            store_u8_s32_x5::<4>(dst_ptr, regi, add)
+        } else {
+            store_u8_s32_x5::<CN>(dst_ptr, regi, add)
+        }
+    }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn store_u8_u32<const CN: usize>(dst_ptr: *mut u8, regi: uint32x4_t) {
     unsafe {
         let s16 = vqmovn_u32(regi);
         let u16_f = vcombine_u16(s16, s16);
@@ -283,8 +424,26 @@ pub unsafe fn store_u8_u32<const CN: usize>(dst_ptr: *mut u8, regi: uint32x4_t) 
     }
 }
 
+/// [store_u8_u32] for a pixel that has another pixel after it in its row: a 3
+/// channel pixel is written as 4 bytes, the 4th landing on the next pixel's
+/// first one, which the caller must write after this.
+///
+/// # Safety
+///
+/// For `CN == 3` the pointer must be valid for writing 4 bytes.
 #[inline(always)]
-pub unsafe fn load_f32_fast<const CN: usize>(ptr: *const f32) -> float32x4_t {
+pub(crate) unsafe fn store_u8_u32_wide<const CN: usize>(dst_ptr: *mut u8, regi: uint32x4_t) {
+    unsafe {
+        if CN == 3 {
+            store_u8_u32::<4>(dst_ptr, regi)
+        } else {
+            store_u8_u32::<CN>(dst_ptr, regi)
+        }
+    }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn load_f32_fast<const CN: usize>(ptr: *const f32) -> float32x4_t {
     unsafe {
         if CN == 4 {
             return vld1q_f32(ptr);
@@ -313,8 +472,26 @@ pub unsafe fn load_f32_fast<const CN: usize>(ptr: *const f32) -> float32x4_t {
     }
 }
 
+/// [load_f32_fast] for a pixel that has another pixel after it in its row: a 3
+/// channel pixel is read as 4 values, so the 4th lane holds the next pixel's
+/// first value, not zero.
+///
+/// # Safety
+///
+/// For `CN == 3` the pointer must be valid for reading 4 values.
 #[inline(always)]
-pub unsafe fn load_u8_u32_fast<const CN: usize>(ptr: *const u8) -> uint32x4_t {
+pub(crate) unsafe fn load_f32_fast_wide<const CN: usize>(ptr: *const f32) -> float32x4_t {
+    unsafe {
+        if CN == 3 {
+            vld1q_f32(ptr)
+        } else {
+            load_f32_fast::<CN>(ptr)
+        }
+    }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn load_u8_u32_fast<const CN: usize>(ptr: *const u8) -> uint32x4_t {
     unsafe {
         if CN == 4 {
             let v0 = vreinterpret_u8_u32(vld1_lane_u32::<0>(ptr as *const u32, vdup_n_u32(0)));
@@ -333,7 +510,7 @@ pub unsafe fn load_u8_u32_fast<const CN: usize>(ptr: *const u8) -> uint32x4_t {
 }
 
 #[inline(always)]
-pub unsafe fn load_u16_s32_fast<const CN: usize>(ptr: *const u16) -> int32x4_t {
+pub(crate) unsafe fn load_u16_s32_fast<const CN: usize>(ptr: *const u16) -> int32x4_t {
     unsafe {
         if CN == 4 {
             vreinterpretq_s32_u32(vmovl_u16(vld1_u16(ptr)))
@@ -346,6 +523,24 @@ pub unsafe fn load_u16_s32_fast<const CN: usize>(ptr: *const u16) -> int32x4_t {
             vreinterpretq_s32_u32(vmovl_u16(v0))
         } else {
             vreinterpretq_s32_u32(vmovl_u16(vld1_lane_u16::<0>(ptr, vdup_n_u16(0))))
+        }
+    }
+}
+
+/// [load_u16_s32_fast] for a pixel that has another pixel after it in its row: a 3
+/// channel pixel is read as 4 values, so the 4th lane holds the next pixel's
+/// first one, not zero.
+///
+/// # Safety
+///
+/// For `CN == 3` the pointer must be valid for reading 4 values.
+#[inline(always)]
+pub(crate) unsafe fn load_u16_s32_fast_wide<const CN: usize>(ptr: *const u16) -> int32x4_t {
+    unsafe {
+        if CN == 3 {
+            load_u16_s32_fast::<4>(ptr)
+        } else {
+            load_u16_s32_fast::<CN>(ptr)
         }
     }
 }
@@ -388,7 +583,7 @@ pub fn load_u8_u16<const CN: usize>(ptr: *const u8) -> uint16x4_t {
     unsafe {
         if CN == 4 {
             vget_low_u16(vmovl_u8(vreinterpret_u8_u32(vld1_lane_u32::<0>(
-                ptr as *mut u32,
+                ptr as *const u32,
                 vdup_n_u32(0),
             ))))
         } else if CN == 3 {
@@ -405,16 +600,32 @@ pub fn load_u8_u16<const CN: usize>(ptr: *const u8) -> uint16x4_t {
     }
 }
 
+/// [load_u8_u16] for a pixel that has another pixel after it in its row: a 3
+/// channel pixel is read as 4 bytes, so the 4th lane holds the next pixel's
+/// first one, not zero.
+///
+/// # Safety
+///
+/// For `CN == 3` the pointer must be valid for reading 4 bytes.
+#[inline(always)]
+pub(crate) unsafe fn load_u8_u16_wide<const CN: usize>(ptr: *const u8) -> uint16x4_t {
+    if CN == 3 {
+        load_u8_u16::<4>(ptr)
+    } else {
+        load_u8_u16::<CN>(ptr)
+    }
+}
+
 #[inline(always)]
 pub(crate) fn vmulq_by_3_s32(k: int32x4_t) -> int32x4_t {
     unsafe { vaddq_s32(vshlq_n_s32::<1>(k), k) }
 }
 
 #[inline(always)]
-pub unsafe fn load_u8<const CN: usize>(ptr: *const u8) -> uint8x8_t {
+pub(crate) unsafe fn load_u8<const CN: usize>(ptr: *const u8) -> uint8x8_t {
     unsafe {
         if CN == 4 {
-            vreinterpret_u8_u32(vld1_lane_u32::<0>(ptr as *mut u32, vdup_n_u32(0)))
+            vreinterpret_u8_u32(vld1_lane_u32::<0>(ptr as *const u32, vdup_n_u32(0)))
         } else if CN == 3 {
             let a0 = vreinterpret_u8_u16(vld1_lane_u16::<0>(ptr as *const _, vdup_n_u16(0)));
             vld1_lane_u8::<2>(ptr.add(2) as *const _, a0)
@@ -422,6 +633,24 @@ pub unsafe fn load_u8<const CN: usize>(ptr: *const u8) -> uint8x8_t {
             vreinterpret_u8_u16(vld1_lane_u16::<0>(ptr as *const _, vdup_n_u16(0)))
         } else {
             vld1_lane_u8::<0>(ptr as *const _, vdup_n_u8(0))
+        }
+    }
+}
+
+/// [load_u8] for a pixel that has another pixel after it in its row: a 3
+/// channel pixel is read as 4 bytes, so the 4th lane holds the next pixel's
+/// first one, not zero.
+///
+/// # Safety
+///
+/// For `CN == 3` the pointer must be valid for reading 4 bytes.
+#[inline(always)]
+pub(crate) unsafe fn load_u8_wide<const CN: usize>(ptr: *const u8) -> uint8x8_t {
+    unsafe {
+        if CN == 3 {
+            load_u8::<4>(ptr)
+        } else {
+            load_u8::<CN>(ptr)
         }
     }
 }
@@ -438,6 +667,24 @@ pub(crate) unsafe fn load_u16<const CN: usize>(ptr: *const u16) -> uint16x4_t {
             vreinterpret_u16_u32(vld1_lane_u32::<0>(ptr as *const u32, vdup_n_u32(0)))
         } else {
             vld1_lane_u16::<0>(ptr, vdup_n_u16(0))
+        }
+    }
+}
+
+/// [load_u16] for a pixel that has another pixel after it in its row: a 3
+/// channel pixel is read as 4 values, so the 4th lane holds the next pixel's
+/// first one, not zero.
+///
+/// # Safety
+///
+/// For `CN == 3` the pointer must be valid for reading 4 values.
+#[inline(always)]
+pub(crate) unsafe fn load_u16_wide<const CN: usize>(ptr: *const u16) -> uint16x4_t {
+    unsafe {
+        if CN == 3 {
+            load_u16::<4>(ptr)
+        } else {
+            load_u16::<CN>(ptr)
         }
     }
 }
@@ -472,7 +719,7 @@ pub(crate) fn prefer_vfma_f32(a: float32x2_t, b: float32x2_t, c: float32x2_t) ->
 
 #[cfg(feature = "nightly_f16")]
 #[inline(always)]
-pub unsafe fn load_f32_f16<const CN: usize>(ptr: *const f16) -> float32x4_t {
+pub(crate) unsafe fn load_f32_f16<const CN: usize>(ptr: *const f16) -> float32x4_t {
     unsafe {
         if CN == 4 {
             let cvt = xvld_f16(ptr);
@@ -496,7 +743,7 @@ pub unsafe fn load_f32_f16<const CN: usize>(ptr: *const f16) -> float32x4_t {
 
 #[cfg(feature = "nightly_f16")]
 #[inline(always)]
-pub unsafe fn store_f32_f16<const CN: usize>(dst_ptr: *mut f16, in_regi: float32x4_t) {
+pub(crate) unsafe fn store_f32_f16<const CN: usize>(dst_ptr: *mut f16, in_regi: float32x4_t) {
     unsafe {
         let out_regi = xvcvt_f16_f32(in_regi);
         if CN == 4 {
@@ -555,6 +802,24 @@ pub(crate) unsafe fn store_u16x4<const CN: usize>(dst_ptr: *mut u16, a0: uint16x
     }
 }
 
+/// [store_u16x4] for a pixel that has another pixel after it in its row: a 3
+/// channel pixel is written as 4 values, the 4th landing on the next pixel's
+/// first one, which the caller must write after this.
+///
+/// # Safety
+///
+/// For `CN == 3` the pointer must be valid for writing 4 values.
+#[inline(always)]
+pub(crate) unsafe fn store_u16x4_wide<const CN: usize>(dst_ptr: *mut u16, a0: uint16x4_t) {
+    unsafe {
+        if CN == 3 {
+            store_u16x4::<4>(dst_ptr, a0)
+        } else {
+            store_u16x4::<CN>(dst_ptr, a0)
+        }
+    }
+}
+
 #[inline(always)]
 pub(crate) unsafe fn store_u16_s32_x4<const CN: usize>(
     dst_ptr: (*mut u16, *mut u16, *mut u16, *mut u16),
@@ -593,8 +858,29 @@ pub(crate) unsafe fn store_u16_s32_x4<const CN: usize>(
     }
 }
 
+/// [store_u16_s32_x4] for pixels that have another pixel after them in their row: a 3
+/// channel pixel is written as 4 values, the 4th landing on the next pixel's
+/// first one, which the caller must write after this.
+///
+/// # Safety
+///
+/// For `CN == 3` every pointer must be valid for writing 4 values.
 #[inline(always)]
-pub unsafe fn store_u16_u32_x4<const CN: usize>(
+pub(crate) unsafe fn store_u16_s32_x4_wide<const CN: usize>(
+    dst_ptr: (*mut u16, *mut u16, *mut u16, *mut u16),
+    regi: int32x4x4_t,
+) {
+    unsafe {
+        if CN == 3 {
+            store_u16_s32_x4::<4>(dst_ptr, regi)
+        } else {
+            store_u16_s32_x4::<CN>(dst_ptr, regi)
+        }
+    }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn store_u16_u32_x4<const CN: usize>(
     dst_ptr: (*mut u16, *mut u16, *mut u16, *mut u16),
     regi: uint32x4x4_t,
 ) {
@@ -631,8 +917,29 @@ pub unsafe fn store_u16_u32_x4<const CN: usize>(
     }
 }
 
+/// [store_u16_u32_x4] for pixels that have another pixel after them in their row: a 3
+/// channel pixel is written as 4 values, the 4th landing on the next pixel's
+/// first one, which the caller must write after this.
+///
+/// # Safety
+///
+/// For `CN == 3` every pointer must be valid for writing 4 values.
 #[inline(always)]
-pub unsafe fn store_u16_s32_x5<const CN: usize>(
+pub(crate) unsafe fn store_u16_u32_x4_wide<const CN: usize>(
+    dst_ptr: (*mut u16, *mut u16, *mut u16, *mut u16),
+    regi: uint32x4x4_t,
+) {
+    unsafe {
+        if CN == 3 {
+            store_u16_u32_x4::<4>(dst_ptr, regi)
+        } else {
+            store_u16_u32_x4::<CN>(dst_ptr, regi)
+        }
+    }
+}
+
+#[inline(always)]
+pub(crate) unsafe fn store_u16_s32_x5<const CN: usize>(
     dst_ptr: (*mut u16, *mut u16, *mut u16, *mut u16, *mut u16),
     regi: int32x4x4_t,
     add: int32x4_t,
@@ -672,6 +979,28 @@ pub unsafe fn store_u16_s32_x5<const CN: usize>(
             vst1_lane_u16::<0>(dst_ptr.2 as *mut _, a2);
             vst1_lane_u16::<0>(dst_ptr.3 as *mut _, a3);
             vst1_lane_u16::<0>(dst_ptr.4 as *mut _, a4);
+        }
+    }
+}
+
+/// [store_u16_s32_x5] for pixels that have another pixel after them in their row: a 3
+/// channel pixel is written as 4 values, the 4th landing on the next pixel's
+/// first one, which the caller must write after this.
+///
+/// # Safety
+///
+/// For `CN == 3` every pointer must be valid for writing 4 values.
+#[inline(always)]
+pub(crate) unsafe fn store_u16_s32_x5_wide<const CN: usize>(
+    dst_ptr: (*mut u16, *mut u16, *mut u16, *mut u16, *mut u16),
+    regi: int32x4x4_t,
+    add: int32x4_t,
+) {
+    unsafe {
+        if CN == 3 {
+            store_u16_s32_x5::<4>(dst_ptr, regi, add)
+        } else {
+            store_u16_s32_x5::<CN>(dst_ptr, regi, add)
         }
     }
 }

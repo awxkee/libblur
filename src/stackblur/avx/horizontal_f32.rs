@@ -26,7 +26,7 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
-use crate::sse::{load_f32, store_f32};
+use crate::sse::{load_f32, load_f32_wide, store_f32, store_f32_wide};
 use crate::stackblur::avx::vertical_f32::Avx2F32x8;
 use crate::stackblur::stack_blur_pass::StackBlurWorkingPass;
 use crate::unsafe_slice::UnsafeSlice;
@@ -83,10 +83,28 @@ fn horiz_f32_pass_stack_impl<const CN: usize>(
             let mut src_ptr2 = stride as usize * (cy + 2);
             let mut src_ptr3 = stride as usize * (cy + 3);
 
-            let src_pixel0 = load_f32::<CN>(pixels.get_ptr(src_ptr0));
-            let src_pixel1 = load_f32::<CN>(pixels.get_ptr(src_ptr1));
-            let src_pixel2 = load_f32::<CN>(pixels.get_ptr(src_ptr2));
-            let src_pixel3 = load_f32::<CN>(pixels.get_ptr(src_ptr3));
+            // The last pixel of each row, read once and before anything is written.
+            // Every other pixel has a neighbour after it in its row, so a 3 channel
+            // pixel is read and written as 4 bytes there: the 4th one read is ignored,
+            // and the 4th one written is the next pixel's first, which was already
+            // read and is written next.
+            let edge = CN * wm as usize;
+            let edge_pixels = (
+                load_f32::<CN>(pixels.get_ptr(src_ptr0 + edge)),
+                load_f32::<CN>(pixels.get_ptr(src_ptr1 + edge)),
+                load_f32::<CN>(pixels.get_ptr(src_ptr2 + edge)),
+                load_f32::<CN>(pixels.get_ptr(src_ptr3 + edge)),
+            );
+            let (src_pixel0, src_pixel1, src_pixel2, src_pixel3) = if wm > 0 {
+                (
+                    load_f32_wide::<CN>(pixels.get_ptr(src_ptr0)),
+                    load_f32_wide::<CN>(pixels.get_ptr(src_ptr1)),
+                    load_f32_wide::<CN>(pixels.get_ptr(src_ptr2)),
+                    load_f32_wide::<CN>(pixels.get_ptr(src_ptr3)),
+                )
+            } else {
+                edge_pixels
+            };
 
             let x0 = _mm256_setr_m128(src_pixel0, src_pixel1);
             let x1 = _mm256_setr_m128(src_pixel2, src_pixel3);
@@ -110,10 +128,16 @@ fn horiz_f32_pass_stack_impl<const CN: usize>(
                     src_ptr3 += CN;
                 }
                 let stack_ptr = stacks.get_unchecked_mut((i + radius) as usize * 2..);
-                let src_pixel0 = load_f32::<CN>(pixels.get_ptr(src_ptr0));
-                let src_pixel1 = load_f32::<CN>(pixels.get_ptr(src_ptr1));
-                let src_pixel2 = load_f32::<CN>(pixels.get_ptr(src_ptr2));
-                let src_pixel3 = load_f32::<CN>(pixels.get_ptr(src_ptr3));
+                let (src_pixel0, src_pixel1, src_pixel2, src_pixel3) = if i < wm {
+                    (
+                        load_f32_wide::<CN>(pixels.get_ptr(src_ptr0)),
+                        load_f32_wide::<CN>(pixels.get_ptr(src_ptr1)),
+                        load_f32_wide::<CN>(pixels.get_ptr(src_ptr2)),
+                        load_f32_wide::<CN>(pixels.get_ptr(src_ptr3)),
+                    )
+                } else {
+                    edge_pixels
+                };
 
                 let x0 = _mm256_setr_m128(src_pixel0, src_pixel1);
                 let x1 = _mm256_setr_m128(src_pixel2, src_pixel3);
@@ -143,74 +167,94 @@ fn horiz_f32_pass_stack_impl<const CN: usize>(
             let mut dst_ptr1 = (cy + 1) * stride as usize;
             let mut dst_ptr2 = (cy + 2) * stride as usize;
             let mut dst_ptr3 = (cy + 3) * stride as usize;
-            for _ in 0..width {
-                let bx0 = _mm256_mul_ps(sums0, v_mul_value);
-                let bx1 = _mm256_mul_ps(sums1, v_mul_value);
+            // Writes the current output pixel of each row with `$store`.
+            macro_rules! write_pixel {
+                ($store:ident) => {{
+                    let bx0 = _mm256_mul_ps(sums0, v_mul_value);
+                    let bx1 = _mm256_mul_ps(sums1, v_mul_value);
 
-                store_f32::<CN>(pixels.get_ptr(dst_ptr0), _mm256_castps256_ps128(bx0));
-                store_f32::<CN>(pixels.get_ptr(dst_ptr1), _mm256_extractf128_ps::<1>(bx0));
-                store_f32::<CN>(pixels.get_ptr(dst_ptr2), _mm256_castps256_ps128(bx1));
-                store_f32::<CN>(pixels.get_ptr(dst_ptr3), _mm256_extractf128_ps::<1>(bx1));
-
-                dst_ptr0 += CN;
-                dst_ptr1 += CN;
-                dst_ptr2 += CN;
-                dst_ptr3 += CN;
-
-                sums0 = _mm256_sub_ps(sums0, sum_out0);
-                sums1 = _mm256_sub_ps(sums1, sum_out1);
-
-                stack_start = sp + div - radius;
-                if stack_start >= div {
-                    stack_start -= div;
-                }
-                let stack = stacks.get_unchecked_mut(stack_start as usize * 2..);
-
-                let stack_val0 = _mm256_load_ps(stack.as_mut_ptr().cast());
-                let stack_val1 = _mm256_load_ps(stack.get_unchecked_mut(1..).as_mut_ptr().cast());
-
-                sum_out0 = _mm256_sub_ps(sum_out0, stack_val0);
-                sum_out1 = _mm256_sub_ps(sum_out1, stack_val1);
-
-                if xp < wm {
-                    src_ptr0 += CN;
-                    src_ptr1 += CN;
-                    src_ptr2 += CN;
-                    src_ptr3 += CN;
-                    xp += 1;
-                }
-
-                let src_pixel0 = load_f32::<CN>(pixels.get_ptr(src_ptr0).cast());
-                let src_pixel1 = load_f32::<CN>(pixels.get_ptr(src_ptr1).cast());
-                let src_pixel2 = load_f32::<CN>(pixels.get_ptr(src_ptr2).cast());
-                let src_pixel3 = load_f32::<CN>(pixels.get_ptr(src_ptr3).cast());
-
-                let x0 = _mm256_setr_m128(src_pixel0, src_pixel1);
-                let x1 = _mm256_setr_m128(src_pixel2, src_pixel3);
-
-                _mm256_store_ps(stack.as_mut_ptr().cast(), x0);
-                _mm256_store_ps(stack.get_unchecked_mut(1..).as_mut_ptr().cast(), x1);
-
-                sum_in0 = _mm256_add_ps(sum_in0, x0);
-                sum_in1 = _mm256_add_ps(sum_in1, x1);
-
-                sums0 = _mm256_add_ps(sums0, sum_in0);
-                sums1 = _mm256_add_ps(sums1, sum_in1);
-
-                sp += 1;
-                if sp >= div {
-                    sp = 0;
-                }
-                let stack = stacks.get_unchecked(sp as usize * 2..);
-                let stack_val0 = _mm256_load_ps(stack.as_ptr().cast());
-                let stack_val1 = _mm256_load_ps(stack.get_unchecked(1..).as_ptr().cast());
-
-                sum_out0 = _mm256_add_ps(sum_out0, stack_val0);
-                sum_out1 = _mm256_add_ps(sum_out1, stack_val1);
-                sum_in0 = _mm256_sub_ps(sum_in0, stack_val0);
-                sum_in1 = _mm256_sub_ps(sum_in1, stack_val1);
+                    $store::<CN>(pixels.get_ptr(dst_ptr0), _mm256_castps256_ps128(bx0));
+                    $store::<CN>(pixels.get_ptr(dst_ptr1), _mm256_extractf128_ps::<1>(bx0));
+                    $store::<CN>(pixels.get_ptr(dst_ptr2), _mm256_castps256_ps128(bx1));
+                    $store::<CN>(pixels.get_ptr(dst_ptr3), _mm256_extractf128_ps::<1>(bx1));
+                }};
             }
 
+            // One output pixel of each row: write it, then move the window on with
+            // `$entering` as the pixels coming in.
+            macro_rules! step {
+                ($entering:expr) => {{
+                    write_pixel!(store_f32_wide);
+                    dst_ptr0 += CN;
+                    dst_ptr1 += CN;
+                    dst_ptr2 += CN;
+                    dst_ptr3 += CN;
+
+                    sums0 = _mm256_sub_ps(sums0, sum_out0);
+                    sums1 = _mm256_sub_ps(sums1, sum_out1);
+
+                    stack_start = sp + div - radius;
+                    if stack_start >= div {
+                        stack_start -= div;
+                    }
+                    let stack = stacks.get_unchecked_mut(stack_start as usize * 2..);
+
+                    let stack_val0 = _mm256_load_ps(stack.as_mut_ptr().cast());
+                    let stack_val1 =
+                        _mm256_load_ps(stack.get_unchecked_mut(1..).as_mut_ptr().cast());
+
+                    sum_out0 = _mm256_sub_ps(sum_out0, stack_val0);
+                    sum_out1 = _mm256_sub_ps(sum_out1, stack_val1);
+
+                    let (src_pixel0, src_pixel1, src_pixel2, src_pixel3) = $entering;
+
+                    let x0 = _mm256_setr_m128(src_pixel0, src_pixel1);
+                    let x1 = _mm256_setr_m128(src_pixel2, src_pixel3);
+
+                    _mm256_store_ps(stack.as_mut_ptr().cast(), x0);
+                    _mm256_store_ps(stack.get_unchecked_mut(1..).as_mut_ptr().cast(), x1);
+
+                    sum_in0 = _mm256_add_ps(sum_in0, x0);
+                    sum_in1 = _mm256_add_ps(sum_in1, x1);
+
+                    sums0 = _mm256_add_ps(sums0, sum_in0);
+                    sums1 = _mm256_add_ps(sums1, sum_in1);
+
+                    sp += 1;
+                    if sp >= div {
+                        sp = 0;
+                    }
+                    let stack = stacks.get_unchecked(sp as usize * 2..);
+                    let stack_val0 = _mm256_load_ps(stack.as_ptr().cast());
+                    let stack_val1 = _mm256_load_ps(stack.get_unchecked(1..).as_ptr().cast());
+
+                    sum_out0 = _mm256_add_ps(sum_out0, stack_val0);
+                    sum_out1 = _mm256_add_ps(sum_out1, stack_val1);
+                    sum_in0 = _mm256_sub_ps(sum_in0, stack_val0);
+                    sum_in1 = _mm256_sub_ps(sum_in1, stack_val1);
+                }};
+            }
+
+            // while the pixel coming in is not the last one of its row
+            let fresh = wm.saturating_sub(radius + 1);
+            for _ in 0..fresh {
+                src_ptr0 += CN;
+                src_ptr1 += CN;
+                src_ptr2 += CN;
+                src_ptr3 += CN;
+                step!((
+                    load_f32_wide::<CN>(pixels.get_ptr(src_ptr0)),
+                    load_f32_wide::<CN>(pixels.get_ptr(src_ptr1)),
+                    load_f32_wide::<CN>(pixels.get_ptr(src_ptr2)),
+                    load_f32_wide::<CN>(pixels.get_ptr(src_ptr3)),
+                ));
+            }
+            // the window has reached the row's end: the last pixel keeps coming in
+            for _ in fresh..wm {
+                step!(edge_pixels);
+            }
+            // the last pixel is written at its own width, and nothing follows it
+            write_pixel!(store_f32);
             cy += 4;
         }
 

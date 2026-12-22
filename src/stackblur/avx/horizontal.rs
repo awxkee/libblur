@@ -26,7 +26,10 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
-use crate::sse::{load_u8_rows_x4, load_u8_s32_fast, store_u8_rows_x4, store_u8_s32};
+use crate::sse::{
+    load_u8_rows_x4, load_u8_rows_x4_wide, load_u8_s32_fast, load_u8_s32_fast_wide,
+    store_u8_rows_x4, store_u8_rows_x4_wide, store_u8_s32, store_u8_s32_wide,
+};
 use crate::stackblur::stack_blur_pass::StackBlurWorkingPass;
 use crate::unsafe_slice::UnsafeSlice;
 use crate::util::ScratchBuffer;
@@ -80,8 +83,8 @@ fn avx_horiz_pass_impl<const CN: usize>(
         // `sums` is advanced by the sign-extended 16-bit difference `sum_in - sum_out`, which
         // fits i16 while 255 * (radius + 1) <= 32767, so this holds for radius <= 127.
         // Bit-exact with the 32-bit loops below.
-        // Only enabled for 4-channel and single-channel images, where it measured faster than the loops below.
-        if radius <= 127 && (CN == 4 || CN == 1) {
+        // Not used for 2-channel images, where it did not measure faster than the loops below.
+        if radius <= 127 && (CN == 4 || CN == 3 || CN == 1) {
             let stacks_u8 = stacks.as_mut_ptr() as *mut u8;
             let z = _mm256_setzero_si256();
 
@@ -94,20 +97,44 @@ fn avx_horiz_pass_impl<const CN: usize>(
                     *p = stride as usize * (yy + k);
                 }
 
-                let src_pixel = _mm256_inserti128_si256::<1>(
+                // The last pixel of each row, read once and before anything is written.
+                // Every other pixel has a neighbour after it in its row, so a 3 channel
+                // pixel is read and written as 4 bytes there: the 4th one read is ignored,
+                // and the 4th one written is the next pixel's first, which was already
+                // read and is written next.
+                let edge = CN * wm as usize;
+                let edge_pixels = _mm256_inserti128_si256::<1>(
                     _mm256_castsi128_si256(load_u8_rows_x4::<CN>((
-                        pixels.get_ptr(src_ptr[0]),
-                        pixels.get_ptr(src_ptr[1]),
-                        pixels.get_ptr(src_ptr[2]),
-                        pixels.get_ptr(src_ptr[3]),
+                        pixels.get_ptr(src_ptr[0] + edge),
+                        pixels.get_ptr(src_ptr[1] + edge),
+                        pixels.get_ptr(src_ptr[2] + edge),
+                        pixels.get_ptr(src_ptr[3] + edge),
                     ))),
                     load_u8_rows_x4::<CN>((
-                        pixels.get_ptr(src_ptr[4]),
-                        pixels.get_ptr(src_ptr[5]),
-                        pixels.get_ptr(src_ptr[6]),
-                        pixels.get_ptr(src_ptr[7]),
+                        pixels.get_ptr(src_ptr[4] + edge),
+                        pixels.get_ptr(src_ptr[5] + edge),
+                        pixels.get_ptr(src_ptr[6] + edge),
+                        pixels.get_ptr(src_ptr[7] + edge),
                     )),
                 );
+                let src_pixel = if wm > 0 {
+                    _mm256_inserti128_si256::<1>(
+                        _mm256_castsi128_si256(load_u8_rows_x4_wide::<CN>((
+                            pixels.get_ptr(src_ptr[0]),
+                            pixels.get_ptr(src_ptr[1]),
+                            pixels.get_ptr(src_ptr[2]),
+                            pixels.get_ptr(src_ptr[3]),
+                        ))),
+                        load_u8_rows_x4_wide::<CN>((
+                            pixels.get_ptr(src_ptr[4]),
+                            pixels.get_ptr(src_ptr[5]),
+                            pixels.get_ptr(src_ptr[6]),
+                            pixels.get_ptr(src_ptr[7]),
+                        )),
+                    )
+                } else {
+                    edge_pixels
+                };
                 let px_lo = _mm256_unpacklo_epi8(src_pixel, z);
                 let px_hi = _mm256_unpackhi_epi8(src_pixel, z);
 
@@ -133,20 +160,24 @@ fn avx_horiz_pass_impl<const CN: usize>(
                         }
                     }
 
-                    let src_pixel = _mm256_inserti128_si256::<1>(
-                        _mm256_castsi128_si256(load_u8_rows_x4::<CN>((
-                            pixels.get_ptr(src_ptr[0]),
-                            pixels.get_ptr(src_ptr[1]),
-                            pixels.get_ptr(src_ptr[2]),
-                            pixels.get_ptr(src_ptr[3]),
-                        ))),
-                        load_u8_rows_x4::<CN>((
-                            pixels.get_ptr(src_ptr[4]),
-                            pixels.get_ptr(src_ptr[5]),
-                            pixels.get_ptr(src_ptr[6]),
-                            pixels.get_ptr(src_ptr[7]),
-                        )),
-                    );
+                    let src_pixel = if i < wm {
+                        _mm256_inserti128_si256::<1>(
+                            _mm256_castsi128_si256(load_u8_rows_x4_wide::<CN>((
+                                pixels.get_ptr(src_ptr[0]),
+                                pixels.get_ptr(src_ptr[1]),
+                                pixels.get_ptr(src_ptr[2]),
+                                pixels.get_ptr(src_ptr[3]),
+                            ))),
+                            load_u8_rows_x4_wide::<CN>((
+                                pixels.get_ptr(src_ptr[4]),
+                                pixels.get_ptr(src_ptr[5]),
+                                pixels.get_ptr(src_ptr[6]),
+                                pixels.get_ptr(src_ptr[7]),
+                            )),
+                        )
+                    } else {
+                        edge_pixels
+                    };
                     _mm256_storeu_si256(
                         stacks_u8.add((i + radius) as usize * 32).cast(),
                         src_pixel,
@@ -190,107 +221,126 @@ fn avx_horiz_pass_impl<const CN: usize>(
                     dst_ptr[k] = (yy + k) * stride as usize;
                 }
 
-                for _ in 0..width {
-                    let a0 = _mm256_mul_ps(_mm256_cvtepi32_ps(sums0), v_mul_value);
-                    let a1 = _mm256_mul_ps(_mm256_cvtepi32_ps(sums1), v_mul_value);
-                    let a2 = _mm256_mul_ps(_mm256_cvtepi32_ps(sums2), v_mul_value);
-                    let a3 = _mm256_mul_ps(_mm256_cvtepi32_ps(sums3), v_mul_value);
+                // Writes the current output pixel of each row with `$store`.
+                macro_rules! write_pixel {
+                    ($store:ident) => {{
+                        let a0 = _mm256_mul_ps(_mm256_cvtepi32_ps(sums0), v_mul_value);
+                        let a1 = _mm256_mul_ps(_mm256_cvtepi32_ps(sums1), v_mul_value);
+                        let a2 = _mm256_mul_ps(_mm256_cvtepi32_ps(sums2), v_mul_value);
+                        let a3 = _mm256_mul_ps(_mm256_cvtepi32_ps(sums3), v_mul_value);
 
-                    let jv0 = _mm256_packus_epi32(_mm256_cvtps_epi32(a0), _mm256_cvtps_epi32(a1));
-                    let jv1 = _mm256_packus_epi32(_mm256_cvtps_epi32(a2), _mm256_cvtps_epi32(a3));
-                    let packed = _mm256_packus_epi16(jv0, jv1);
+                        let jv0 =
+                            _mm256_packus_epi32(_mm256_cvtps_epi32(a0), _mm256_cvtps_epi32(a1));
+                        let jv1 =
+                            _mm256_packus_epi32(_mm256_cvtps_epi32(a2), _mm256_cvtps_epi32(a3));
+                        let packed = _mm256_packus_epi16(jv0, jv1);
 
-                    store_u8_rows_x4::<CN>(
-                        (
-                            pixels.get_ptr(dst_ptr[0]),
-                            pixels.get_ptr(dst_ptr[1]),
-                            pixels.get_ptr(dst_ptr[2]),
-                            pixels.get_ptr(dst_ptr[3]),
-                        ),
-                        _mm256_castsi256_si128(packed),
-                    );
-                    store_u8_rows_x4::<CN>(
-                        (
-                            pixels.get_ptr(dst_ptr[4]),
-                            pixels.get_ptr(dst_ptr[5]),
-                            pixels.get_ptr(dst_ptr[6]),
-                            pixels.get_ptr(dst_ptr[7]),
-                        ),
-                        _mm256_extracti128_si256::<1>(packed),
-                    );
+                        $store::<CN>(
+                            (
+                                pixels.get_ptr(dst_ptr[0]),
+                                pixels.get_ptr(dst_ptr[1]),
+                                pixels.get_ptr(dst_ptr[2]),
+                                pixels.get_ptr(dst_ptr[3]),
+                            ),
+                            _mm256_castsi256_si128(packed),
+                        );
+                        $store::<CN>(
+                            (
+                                pixels.get_ptr(dst_ptr[4]),
+                                pixels.get_ptr(dst_ptr[5]),
+                                pixels.get_ptr(dst_ptr[6]),
+                                pixels.get_ptr(dst_ptr[7]),
+                            ),
+                            _mm256_extracti128_si256::<1>(packed),
+                        );
+                    }};
+                }
 
-                    for p in dst_ptr.iter_mut() {
-                        *p += CN;
-                    }
-
-                    stack_start = sp + div - radius;
-                    if stack_start >= div {
-                        stack_start -= div;
-                    }
-
-                    let stack_ptr = stacks_u8.add(stack_start as usize * 32);
-                    let stack_old = _mm256_loadu_si256(stack_ptr.cast());
-
-                    if xp < wm {
-                        for p in src_ptr.iter_mut() {
+                // One output pixel of each row: write it, then move the window on with
+                // `$entering` as the pixels coming in.
+                macro_rules! step {
+                    ($entering:expr) => {{
+                        write_pixel!(store_u8_rows_x4_wide);
+                        for p in dst_ptr.iter_mut() {
                             *p += CN;
                         }
-                        xp += 1;
-                    }
 
-                    let src_pixel = _mm256_inserti128_si256::<1>(
-                        _mm256_castsi128_si256(load_u8_rows_x4::<CN>((
+                        stack_start = sp + div - radius;
+                        if stack_start >= div {
+                            stack_start -= div;
+                        }
+
+                        let stack_ptr = stacks_u8.add(stack_start as usize * 32);
+                        let stack_old = _mm256_loadu_si256(stack_ptr.cast());
+
+                        let src_pixel = $entering;
+                        _mm256_storeu_si256(stack_ptr.cast(), src_pixel);
+
+                        sum_in_lo = _mm256_add_epi16(sum_in_lo, _mm256_unpacklo_epi8(src_pixel, z));
+                        sum_in_hi = _mm256_add_epi16(sum_in_hi, _mm256_unpackhi_epi8(src_pixel, z));
+
+                        // sums += sum_in - sum_out
+                        let d_lo = _mm256_sub_epi16(sum_in_lo, sum_out_lo);
+                        let d_hi = _mm256_sub_epi16(sum_in_hi, sum_out_hi);
+                        let s_lo = _mm256_srai_epi16::<15>(d_lo);
+                        let s_hi = _mm256_srai_epi16::<15>(d_hi);
+
+                        sums0 = _mm256_add_epi32(sums0, _mm256_unpacklo_epi16(d_lo, s_lo));
+                        sums1 = _mm256_add_epi32(sums1, _mm256_unpackhi_epi16(d_lo, s_lo));
+                        sums2 = _mm256_add_epi32(sums2, _mm256_unpacklo_epi16(d_hi, s_hi));
+                        sums3 = _mm256_add_epi32(sums3, _mm256_unpackhi_epi16(d_hi, s_hi));
+
+                        sp += 1;
+                        if sp >= div {
+                            sp = 0;
+                        }
+
+                        let stack_next = _mm256_loadu_si256(stacks_u8.add(sp as usize * 32).cast());
+                        let next_lo = _mm256_unpacklo_epi8(stack_next, z);
+                        let next_hi = _mm256_unpackhi_epi8(stack_next, z);
+
+                        // sum_out += next - old
+                        sum_out_lo = _mm256_add_epi16(
+                            sum_out_lo,
+                            _mm256_sub_epi16(next_lo, _mm256_unpacklo_epi8(stack_old, z)),
+                        );
+                        sum_out_hi = _mm256_add_epi16(
+                            sum_out_hi,
+                            _mm256_sub_epi16(next_hi, _mm256_unpackhi_epi8(stack_old, z)),
+                        );
+
+                        sum_in_lo = _mm256_sub_epi16(sum_in_lo, next_lo);
+                        sum_in_hi = _mm256_sub_epi16(sum_in_hi, next_hi);
+                    }};
+                }
+
+                // while the pixel coming in is not the last one of its row
+                let fresh = wm.saturating_sub(radius + 1);
+                for _ in 0..fresh {
+                    for p in src_ptr.iter_mut() {
+                        *p += CN;
+                    }
+                    step!(_mm256_inserti128_si256::<1>(
+                        _mm256_castsi128_si256(load_u8_rows_x4_wide::<CN>((
                             pixels.get_ptr(src_ptr[0]),
                             pixels.get_ptr(src_ptr[1]),
                             pixels.get_ptr(src_ptr[2]),
                             pixels.get_ptr(src_ptr[3]),
                         ))),
-                        load_u8_rows_x4::<CN>((
+                        load_u8_rows_x4_wide::<CN>((
                             pixels.get_ptr(src_ptr[4]),
                             pixels.get_ptr(src_ptr[5]),
                             pixels.get_ptr(src_ptr[6]),
                             pixels.get_ptr(src_ptr[7]),
                         )),
-                    );
-                    _mm256_storeu_si256(stack_ptr.cast(), src_pixel);
-
-                    sum_in_lo = _mm256_add_epi16(sum_in_lo, _mm256_unpacklo_epi8(src_pixel, z));
-                    sum_in_hi = _mm256_add_epi16(sum_in_hi, _mm256_unpackhi_epi8(src_pixel, z));
-
-                    // sums += sum_in - sum_out
-                    let d_lo = _mm256_sub_epi16(sum_in_lo, sum_out_lo);
-                    let d_hi = _mm256_sub_epi16(sum_in_hi, sum_out_hi);
-                    let s_lo = _mm256_srai_epi16::<15>(d_lo);
-                    let s_hi = _mm256_srai_epi16::<15>(d_hi);
-
-                    sums0 = _mm256_add_epi32(sums0, _mm256_unpacklo_epi16(d_lo, s_lo));
-                    sums1 = _mm256_add_epi32(sums1, _mm256_unpackhi_epi16(d_lo, s_lo));
-                    sums2 = _mm256_add_epi32(sums2, _mm256_unpacklo_epi16(d_hi, s_hi));
-                    sums3 = _mm256_add_epi32(sums3, _mm256_unpackhi_epi16(d_hi, s_hi));
-
-                    sp += 1;
-                    if sp >= div {
-                        sp = 0;
-                    }
-
-                    let stack_next = _mm256_loadu_si256(stacks_u8.add(sp as usize * 32).cast());
-                    let next_lo = _mm256_unpacklo_epi8(stack_next, z);
-                    let next_hi = _mm256_unpackhi_epi8(stack_next, z);
-
-                    // sum_out += next - old
-                    sum_out_lo = _mm256_add_epi16(
-                        sum_out_lo,
-                        _mm256_sub_epi16(next_lo, _mm256_unpacklo_epi8(stack_old, z)),
-                    );
-                    sum_out_hi = _mm256_add_epi16(
-                        sum_out_hi,
-                        _mm256_sub_epi16(next_hi, _mm256_unpackhi_epi8(stack_old, z)),
-                    );
-
-                    sum_in_lo = _mm256_sub_epi16(sum_in_lo, next_lo);
-                    sum_in_hi = _mm256_sub_epi16(sum_in_hi, next_hi);
+                    ));
                 }
-
+                // the window has reached the row's end: the last pixel keeps coming in
+                for _ in fresh..wm {
+                    step!(edge_pixels);
+                }
+                // the last pixel is written at its own width, and nothing follows it
+                write_pixel!(store_u8_rows_x4);
                 yy += 8;
             }
         }
@@ -310,10 +360,28 @@ fn avx_horiz_pass_impl<const CN: usize>(
             let mut src_ptr2 = stride as usize * (yy + 2);
             let mut src_ptr3 = stride as usize * (yy + 3);
 
-            let src_pixel0 = load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr0));
-            let src_pixel1 = load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr1));
-            let src_pixel2 = load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr2));
-            let src_pixel3 = load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr3));
+            // The last pixel of each row, read once and before anything is written.
+            // Every other pixel has a neighbour after it in its row, so a 3 channel
+            // pixel is read and written as 4 bytes there: the 4th one read is ignored,
+            // and the 4th one written is the next pixel's first, which was already
+            // read and is written next.
+            let edge = CN * wm as usize;
+            let edge_pixels = (
+                load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr0 + edge)),
+                load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr1 + edge)),
+                load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr2 + edge)),
+                load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr3 + edge)),
+            );
+            let (src_pixel0, src_pixel1, src_pixel2, src_pixel3) = if wm > 0 {
+                (
+                    load_u8_s32_fast_wide::<CN>(pixels.get_ptr(src_ptr0)),
+                    load_u8_s32_fast_wide::<CN>(pixels.get_ptr(src_ptr1)),
+                    load_u8_s32_fast_wide::<CN>(pixels.get_ptr(src_ptr2)),
+                    load_u8_s32_fast_wide::<CN>(pixels.get_ptr(src_ptr3)),
+                )
+            } else {
+                edge_pixels
+            };
 
             let px0 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(src_pixel0), src_pixel1);
             let px1 = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(src_pixel2), src_pixel3);
@@ -340,10 +408,16 @@ fn avx_horiz_pass_impl<const CN: usize>(
                 }
                 let stack_ptr = stacks.get_unchecked_mut((i + radius) as usize * 2..);
 
-                let src_pixel0 = load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr0));
-                let src_pixel1 = load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr1));
-                let src_pixel2 = load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr2));
-                let src_pixel3 = load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr3));
+                let (src_pixel0, src_pixel1, src_pixel2, src_pixel3) = if i < wm {
+                    (
+                        load_u8_s32_fast_wide::<CN>(pixels.get_ptr(src_ptr0)),
+                        load_u8_s32_fast_wide::<CN>(pixels.get_ptr(src_ptr1)),
+                        load_u8_s32_fast_wide::<CN>(pixels.get_ptr(src_ptr2)),
+                        load_u8_s32_fast_wide::<CN>(pixels.get_ptr(src_ptr3)),
+                    )
+                } else {
+                    edge_pixels
+                };
 
                 let px0 =
                     _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(src_pixel0), src_pixel1);
@@ -378,83 +452,106 @@ fn avx_horiz_pass_impl<const CN: usize>(
             let mut dst_ptr2 = (yy + 2) * stride as usize;
             let mut dst_ptr3 = (yy + 3) * stride as usize;
 
-            for _ in 0..width {
-                let o0 = _mm256_cvtepi32_ps(sums0);
-                let o1 = _mm256_cvtepi32_ps(sums1);
+            // Writes the current output pixel of each row with `$store`.
+            macro_rules! write_pixel {
+                ($store:ident) => {{
+                    let o0 = _mm256_cvtepi32_ps(sums0);
+                    let o1 = _mm256_cvtepi32_ps(sums1);
 
-                let r0 = _mm256_mul_ps(o0, v_mul_value);
-                let r1 = _mm256_mul_ps(o1, v_mul_value);
+                    let r0 = _mm256_mul_ps(o0, v_mul_value);
+                    let r1 = _mm256_mul_ps(o1, v_mul_value);
 
-                let cv0 = _mm256_cvtps_epi32(r0);
-                let cv1 = _mm256_cvtps_epi32(r1);
+                    let cv0 = _mm256_cvtps_epi32(r0);
+                    let cv1 = _mm256_cvtps_epi32(r1);
 
-                store_u8_s32::<CN>(pixels.get_ptr(dst_ptr0), _mm256_castsi256_si128(cv0));
-                store_u8_s32::<CN>(pixels.get_ptr(dst_ptr1), _mm256_extracti128_si256::<1>(cv0));
-                store_u8_s32::<CN>(pixels.get_ptr(dst_ptr2), _mm256_castsi256_si128(cv1));
-                store_u8_s32::<CN>(pixels.get_ptr(dst_ptr3), _mm256_extracti128_si256::<1>(cv1));
-
-                dst_ptr0 += CN;
-                dst_ptr1 += CN;
-                dst_ptr2 += CN;
-                dst_ptr3 += CN;
-
-                sums0 = _mm256_sub_epi32(sums0, sum_out0);
-                sums1 = _mm256_sub_epi32(sums1, sum_out1);
-
-                stack_start = sp + div - radius;
-                if stack_start >= div {
-                    stack_start -= div;
-                }
-                let stack = stacks.get_unchecked_mut(stack_start as usize * 2..);
-
-                let stack_val0 = _mm256_load_si256(stack.as_ptr().cast());
-                let stack_val1 = _mm256_load_si256(stack.get_unchecked(1..).as_ptr().cast());
-
-                sum_out0 = _mm256_sub_epi32(sum_out0, stack_val0);
-                sum_out1 = _mm256_sub_epi32(sum_out1, stack_val1);
-
-                if xp < wm {
-                    src_ptr0 += CN;
-                    src_ptr1 += CN;
-                    src_ptr2 += CN;
-                    src_ptr3 += CN;
-                    xp += 1;
-                }
-
-                let src_pixel0 = load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr0));
-                let src_pixel1 = load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr1));
-                let src_pixel2 = load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr2));
-                let src_pixel3 = load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr3));
-
-                let px0 =
-                    _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(src_pixel0), src_pixel1);
-                let px1 =
-                    _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(src_pixel2), src_pixel3);
-
-                _mm256_store_si256(stack.as_mut_ptr().cast(), px0);
-                _mm256_store_si256(stack.get_unchecked_mut(1..).as_mut_ptr().cast(), px1);
-
-                sum_in0 = _mm256_add_epi32(sum_in0, px0);
-                sum_in1 = _mm256_add_epi32(sum_in1, px1);
-
-                sums0 = _mm256_add_epi32(sums0, sum_in0);
-                sums1 = _mm256_add_epi32(sums1, sum_in1);
-
-                sp += 1;
-                if sp >= div {
-                    sp = 0;
-                }
-                let stack = stacks.get_unchecked(sp as usize * 2..);
-                let stack_val0 = _mm256_load_si256(stack.as_ptr().cast());
-                let stack_val1 = _mm256_load_si256(stack.get_unchecked(1..).as_ptr().cast());
-
-                sum_out0 = _mm256_add_epi32(sum_out0, stack_val0);
-                sum_out1 = _mm256_add_epi32(sum_out1, stack_val1);
-
-                sum_in0 = _mm256_sub_epi32(sum_in0, stack_val0);
-                sum_in1 = _mm256_sub_epi32(sum_in1, stack_val1);
+                    $store::<CN>(pixels.get_ptr(dst_ptr0), _mm256_castsi256_si128(cv0));
+                    $store::<CN>(pixels.get_ptr(dst_ptr1), _mm256_extracti128_si256::<1>(cv0));
+                    $store::<CN>(pixels.get_ptr(dst_ptr2), _mm256_castsi256_si128(cv1));
+                    $store::<CN>(pixels.get_ptr(dst_ptr3), _mm256_extracti128_si256::<1>(cv1));
+                }};
             }
 
+            // One output pixel of each row: write it, then move the window on with
+            // `$entering` as the pixels coming in.
+            macro_rules! step {
+                ($entering:expr) => {{
+                    write_pixel!(store_u8_s32_wide);
+                    dst_ptr0 += CN;
+                    dst_ptr1 += CN;
+                    dst_ptr2 += CN;
+                    dst_ptr3 += CN;
+
+                    sums0 = _mm256_sub_epi32(sums0, sum_out0);
+                    sums1 = _mm256_sub_epi32(sums1, sum_out1);
+
+                    stack_start = sp + div - radius;
+                    if stack_start >= div {
+                        stack_start -= div;
+                    }
+                    let stack = stacks.get_unchecked_mut(stack_start as usize * 2..);
+
+                    let stack_val0 = _mm256_load_si256(stack.as_ptr().cast());
+                    let stack_val1 = _mm256_load_si256(stack.get_unchecked(1..).as_ptr().cast());
+
+                    sum_out0 = _mm256_sub_epi32(sum_out0, stack_val0);
+                    sum_out1 = _mm256_sub_epi32(sum_out1, stack_val1);
+
+                    let (src_pixel0, src_pixel1, src_pixel2, src_pixel3) = $entering;
+
+                    let px0 = _mm256_inserti128_si256::<1>(
+                        _mm256_castsi128_si256(src_pixel0),
+                        src_pixel1,
+                    );
+                    let px1 = _mm256_inserti128_si256::<1>(
+                        _mm256_castsi128_si256(src_pixel2),
+                        src_pixel3,
+                    );
+
+                    _mm256_store_si256(stack.as_mut_ptr().cast(), px0);
+                    _mm256_store_si256(stack.get_unchecked_mut(1..).as_mut_ptr().cast(), px1);
+
+                    sum_in0 = _mm256_add_epi32(sum_in0, px0);
+                    sum_in1 = _mm256_add_epi32(sum_in1, px1);
+
+                    sums0 = _mm256_add_epi32(sums0, sum_in0);
+                    sums1 = _mm256_add_epi32(sums1, sum_in1);
+
+                    sp += 1;
+                    if sp >= div {
+                        sp = 0;
+                    }
+                    let stack = stacks.get_unchecked(sp as usize * 2..);
+                    let stack_val0 = _mm256_load_si256(stack.as_ptr().cast());
+                    let stack_val1 = _mm256_load_si256(stack.get_unchecked(1..).as_ptr().cast());
+
+                    sum_out0 = _mm256_add_epi32(sum_out0, stack_val0);
+                    sum_out1 = _mm256_add_epi32(sum_out1, stack_val1);
+
+                    sum_in0 = _mm256_sub_epi32(sum_in0, stack_val0);
+                    sum_in1 = _mm256_sub_epi32(sum_in1, stack_val1);
+                }};
+            }
+
+            // while the pixel coming in is not the last one of its row
+            let fresh = wm.saturating_sub(radius + 1);
+            for _ in 0..fresh {
+                src_ptr0 += CN;
+                src_ptr1 += CN;
+                src_ptr2 += CN;
+                src_ptr3 += CN;
+                step!((
+                    load_u8_s32_fast_wide::<CN>(pixels.get_ptr(src_ptr0)),
+                    load_u8_s32_fast_wide::<CN>(pixels.get_ptr(src_ptr1)),
+                    load_u8_s32_fast_wide::<CN>(pixels.get_ptr(src_ptr2)),
+                    load_u8_s32_fast_wide::<CN>(pixels.get_ptr(src_ptr3)),
+                ));
+            }
+            // the window has reached the row's end: the last pixel keeps coming in
+            for _ in fresh..wm {
+                step!(edge_pixels);
+            }
+            // the last pixel is written at its own width, and nothing follows it
+            write_pixel!(store_u8_s32);
             yy += 4;
         }
 

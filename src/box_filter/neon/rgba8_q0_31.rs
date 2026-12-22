@@ -25,6 +25,9 @@
 // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+use crate::neon::load_u8_u16_wide;
+use crate::neon::load_u8_wide;
+use crate::neon::store_u8_s32_wide;
 use std::arch::aarch64::*;
 
 use crate::neon::{load_u8, load_u8_u16, store_u8_s32, vmulq_u16_low_s32};
@@ -98,7 +101,7 @@ pub(crate) fn box_blur_horizontal_pass_neon_rdm<const CN: usize>(
     end_y: u32,
 ) {
     unsafe {
-        if radius < 240 && CN == 3 {
+        if radius < super::rgba8::U16_SUM_RADIUS && CN == 3 {
             box_blur_horizontal_pass_neon_impl_low_rad::<CN>(
                 src, src_stride, dst, dst_stride, width, radius, start_y, end_y,
             );
@@ -144,18 +147,51 @@ fn box_blur_horizontal_pass_neon_impl_low_rad<const CN: usize>(
             let mut store_2: uint16x8_t;
             let mut store_3: uint16x8_t;
 
+            // The last pixel of each row, read once. Every other pixel has a
+            // neighbour after it in its row, so a 3 channel pixel is read and
+            // written 4 bytes at a time there: the 4th byte read is ignored, and
+            // the 4th byte written is the next pixel's first one, which is written
+            // next.
+            let last = (width as usize - 1) * CN;
+            let last_0 = load_u8::<CN>(src.as_ptr().add(y_src_shift + last));
+            let last_1 = load_u8::<CN>(src.as_ptr().add(y_src_shift + src_stride as usize + last));
+            let last_2 = load_u8::<CN>(
+                src.as_ptr()
+                    .add(y_src_shift + src_stride as usize * 2 + last),
+            );
+            let last_3 = load_u8::<CN>(
+                src.as_ptr()
+                    .add(y_src_shift + src_stride as usize * 3 + last),
+            );
+
             {
                 let s_ptr_0 = src.as_ptr().add(y_src_shift);
-                let edge_colors_0 = load_u8::<CN>(s_ptr_0);
+                let edge_colors_0 = if width > 1 {
+                    load_u8_wide::<CN>(s_ptr_0)
+                } else {
+                    last_0
+                };
 
                 let s_ptr_1 = src.as_ptr().add(y_src_shift + src_stride as usize);
-                let edge_colors_1 = load_u8::<CN>(s_ptr_1);
+                let edge_colors_1 = if width > 1 {
+                    load_u8_wide::<CN>(s_ptr_1)
+                } else {
+                    last_1
+                };
 
                 let s_ptr_2 = src.as_ptr().add(y_src_shift + src_stride as usize * 2);
-                let edge_colors_2 = load_u8::<CN>(s_ptr_2);
+                let edge_colors_2 = if width > 1 {
+                    load_u8_wide::<CN>(s_ptr_2)
+                } else {
+                    last_2
+                };
 
                 let s_ptr_3 = src.as_ptr().add(y_src_shift + src_stride as usize * 3);
-                let edge_colors_3 = load_u8::<CN>(s_ptr_3);
+                let edge_colors_3 = if width > 1 {
+                    load_u8_wide::<CN>(s_ptr_3)
+                } else {
+                    last_3
+                };
 
                 store_0 = vmull_u8(edge_colors_0, v_edge_count);
                 store_1 = vmull_u8(edge_colors_1, v_edge_count);
@@ -209,126 +245,32 @@ fn box_blur_horizontal_pass_neon_impl_low_rad<const CN: usize>(
                     let px = x.min(width as usize - 1) * CN;
 
                     let s_ptr_0 = src.as_ptr().add(y_src_shift + px);
-                    let edge_colors_0 = load_u8::<CN>(s_ptr_0);
+                    let edge_colors_0 = if x < width as usize - 1 {
+                        load_u8_wide::<CN>(s_ptr_0)
+                    } else {
+                        last_0
+                    };
 
                     let s_ptr_1 = src.as_ptr().add(y_src_shift + src_stride as usize + px);
-                    let edge_colors_1 = load_u8::<CN>(s_ptr_1);
+                    let edge_colors_1 = if x < width as usize - 1 {
+                        load_u8_wide::<CN>(s_ptr_1)
+                    } else {
+                        last_1
+                    };
 
                     let s_ptr_2 = src.as_ptr().add(y_src_shift + src_stride as usize * 2 + px);
-                    let edge_colors_2 = load_u8::<CN>(s_ptr_2);
+                    let edge_colors_2 = if x < width as usize - 1 {
+                        load_u8_wide::<CN>(s_ptr_2)
+                    } else {
+                        last_2
+                    };
 
                     let s_ptr_3 = src.as_ptr().add(y_src_shift + src_stride as usize * 3 + px);
-                    let edge_colors_3 = load_u8::<CN>(s_ptr_3);
-
-                    store_0 = vaddw_u8(store_0, edge_colors_0);
-                    store_1 = vaddw_u8(store_1, edge_colors_1);
-                    store_2 = vaddw_u8(store_2, edge_colors_2);
-                    store_3 = vaddw_u8(store_3, edge_colors_3);
-                }
-            }
-
-            for x in 0..width {
-                let px = x as usize * CN;
-
-                {
-                    let (scale_store0, scale_store1, scale_store2, scale_store3) =
-                        mul_set_low_u16_v4(store_0, store_1, store_2, store_3, v_weight);
-
-                    let px_160 = vqmovun_s32(scale_store0);
-                    let px_161 = vqmovun_s32(scale_store1);
-                    let px_162 = vqmovun_s32(scale_store2);
-                    let px_163 = vqmovun_s32(scale_store3);
-
-                    let px_80 = vqmovn_u16(vcombine_u16(px_160, px_160));
-                    let px_81 = vqmovn_u16(vcombine_u16(px_161, px_161));
-                    let px_82 = vqmovn_u16(vcombine_u16(px_162, px_162));
-                    let px_83 = vqmovn_u16(vcombine_u16(px_163, px_163));
-
-                    let bytes_offset_0 = y_dst_shift + px;
-                    let bytes_offset_1 = y_dst_shift + dst_stride as usize + px;
-                    let bytes_offset_2 = y_dst_shift + dst_stride as usize * 2 + px;
-                    let bytes_offset_3 = y_dst_shift + dst_stride as usize * 3 + px;
-                    if CN == 4 {
-                        let dst_ptr_0 = unsafe_dst.get_ptr(bytes_offset_0) as *mut u32;
-                        vst1_lane_u32::<0>(dst_ptr_0, vreinterpret_u32_u8(px_80));
-
-                        let dst_ptr_1 = unsafe_dst.get_ptr(bytes_offset_1) as *mut u32;
-                        vst1_lane_u32::<0>(dst_ptr_1, vreinterpret_u32_u8(px_81));
-
-                        let dst_ptr_2 = unsafe_dst.get_ptr(bytes_offset_2) as *mut u32;
-                        vst1_lane_u32::<0>(dst_ptr_2, vreinterpret_u32_u8(px_82));
-
-                        let dst_ptr_3 = unsafe_dst.get_ptr(bytes_offset_3) as *mut u32;
-                        vst1_lane_u32::<0>(dst_ptr_3, vreinterpret_u32_u8(px_83));
+                    let edge_colors_3 = if x < width as usize - 1 {
+                        load_u8_wide::<CN>(s_ptr_3)
                     } else {
-                        let dst_ptr_0 = unsafe_dst.get_ptr(bytes_offset_0);
-                        vst1_lane_u16::<0>(dst_ptr_0 as *mut u16, vreinterpret_u16_u8(px_80));
-                        vst1_lane_u8::<2>(dst_ptr_0.add(2), px_80);
-
-                        let dst_ptr_1 = unsafe_dst.get_ptr(bytes_offset_1);
-                        vst1_lane_u16::<0>(dst_ptr_1 as *mut u16, vreinterpret_u16_u8(px_81));
-                        vst1_lane_u8::<2>(dst_ptr_1.add(2), px_81);
-
-                        let dst_ptr_2 = unsafe_dst.get_ptr(bytes_offset_2);
-                        vst1_lane_u16::<0>(dst_ptr_2 as *mut u16, vreinterpret_u16_u8(px_82));
-                        vst1_lane_u8::<2>(dst_ptr_2.add(2), px_82);
-
-                        let dst_ptr_3 = unsafe_dst.get_ptr(bytes_offset_3);
-                        vst1_lane_u16::<0>(dst_ptr_3 as *mut u16, vreinterpret_u16_u8(px_83));
-                        vst1_lane_u8::<2>(dst_ptr_3.add(2), px_83);
-                    }
-                }
-
-                // subtract previous
-                {
-                    let previous_x = (x as i64 - half_kernel as i64).max(0) as usize;
-                    let previous = previous_x * CN;
-
-                    let s_ptr_0 = src.as_ptr().add(y_src_shift + previous);
-                    let edge_colors_0 = load_u8::<CN>(s_ptr_0);
-
-                    let s_ptr_1 = src
-                        .as_ptr()
-                        .add(y_src_shift + src_stride as usize + previous);
-                    let edge_colors_1 = load_u8::<CN>(s_ptr_1);
-
-                    let s_ptr_2 = src
-                        .as_ptr()
-                        .add(y_src_shift + src_stride as usize * 2 + previous);
-                    let edge_colors_2 = load_u8::<CN>(s_ptr_2);
-
-                    let s_ptr_3 = src
-                        .as_ptr()
-                        .add(y_src_shift + src_stride as usize * 3 + previous);
-                    let edge_colors_3 = load_u8::<CN>(s_ptr_3);
-
-                    store_0 = vsubw_u8(store_0, edge_colors_0);
-                    store_1 = vsubw_u8(store_1, edge_colors_1);
-                    store_2 = vsubw_u8(store_2, edge_colors_2);
-                    store_3 = vsubw_u8(store_3, edge_colors_3);
-                }
-
-                // add next
-                {
-                    let next_x = (x + half_kernel + 1).min(width - 1) as usize;
-
-                    let next = next_x * CN;
-
-                    let s_ptr_0 = src.as_ptr().add(y_src_shift + next);
-                    let edge_colors_0 = load_u8::<CN>(s_ptr_0);
-
-                    let s_ptr_1 = src.as_ptr().add(y_src_shift + src_stride as usize + next);
-                    let edge_colors_1 = load_u8::<CN>(s_ptr_1);
-
-                    let s_ptr_2 = src
-                        .as_ptr()
-                        .add(y_src_shift + src_stride as usize * 2 + next);
-                    let edge_colors_2 = load_u8::<CN>(s_ptr_2);
-
-                    let s_ptr_3 = src
-                        .as_ptr()
-                        .add(y_src_shift + src_stride as usize * 3 + next);
-                    let edge_colors_3 = load_u8::<CN>(s_ptr_3);
+                        last_3
+                    };
 
                     store_0 = vaddw_u8(store_0, edge_colors_0);
                     store_1 = vaddw_u8(store_1, edge_colors_1);
@@ -336,18 +278,156 @@ fn box_blur_horizontal_pass_neon_impl_low_rad<const CN: usize>(
                     store_3 = vaddw_u8(store_3, edge_colors_3);
                 }
             }
+
+            // Writes output pixel `$x` of each row; `$wide` says it has a pixel
+            // after it in its row.
+            macro_rules! write_pixel {
+                ($x:expr, $wide:expr) => {{
+                    let px = $x as usize * CN;
+
+                    {
+                        let (scale_store0, scale_store1, scale_store2, scale_store3) =
+                            mul_set_low_u16_v4(store_0, store_1, store_2, store_3, v_weight);
+
+                        let px_160 = vqmovun_s32(scale_store0);
+                        let px_161 = vqmovun_s32(scale_store1);
+                        let px_162 = vqmovun_s32(scale_store2);
+                        let px_163 = vqmovun_s32(scale_store3);
+
+                        let px_80 = vqmovn_u16(vcombine_u16(px_160, px_160));
+                        let px_81 = vqmovn_u16(vcombine_u16(px_161, px_161));
+                        let px_82 = vqmovn_u16(vcombine_u16(px_162, px_162));
+                        let px_83 = vqmovn_u16(vcombine_u16(px_163, px_163));
+
+                        let bytes_offset_0 = y_dst_shift + px;
+                        let bytes_offset_1 = y_dst_shift + dst_stride as usize + px;
+                        let bytes_offset_2 = y_dst_shift + dst_stride as usize * 2 + px;
+                        let bytes_offset_3 = y_dst_shift + dst_stride as usize * 3 + px;
+                        if CN == 4 || (CN == 3 && $wide) {
+                            let dst_ptr_0 = unsafe_dst.get_ptr(bytes_offset_0) as *mut u32;
+                            vst1_lane_u32::<0>(dst_ptr_0, vreinterpret_u32_u8(px_80));
+
+                            let dst_ptr_1 = unsafe_dst.get_ptr(bytes_offset_1) as *mut u32;
+                            vst1_lane_u32::<0>(dst_ptr_1, vreinterpret_u32_u8(px_81));
+
+                            let dst_ptr_2 = unsafe_dst.get_ptr(bytes_offset_2) as *mut u32;
+                            vst1_lane_u32::<0>(dst_ptr_2, vreinterpret_u32_u8(px_82));
+
+                            let dst_ptr_3 = unsafe_dst.get_ptr(bytes_offset_3) as *mut u32;
+                            vst1_lane_u32::<0>(dst_ptr_3, vreinterpret_u32_u8(px_83));
+                        } else {
+                            let dst_ptr_0 = unsafe_dst.get_ptr(bytes_offset_0);
+                            vst1_lane_u16::<0>(dst_ptr_0 as *mut u16, vreinterpret_u16_u8(px_80));
+                            vst1_lane_u8::<2>(dst_ptr_0.add(2), px_80);
+
+                            let dst_ptr_1 = unsafe_dst.get_ptr(bytes_offset_1);
+                            vst1_lane_u16::<0>(dst_ptr_1 as *mut u16, vreinterpret_u16_u8(px_81));
+                            vst1_lane_u8::<2>(dst_ptr_1.add(2), px_81);
+
+                            let dst_ptr_2 = unsafe_dst.get_ptr(bytes_offset_2);
+                            vst1_lane_u16::<0>(dst_ptr_2 as *mut u16, vreinterpret_u16_u8(px_82));
+                            vst1_lane_u8::<2>(dst_ptr_2.add(2), px_82);
+
+                            let dst_ptr_3 = unsafe_dst.get_ptr(bytes_offset_3);
+                            vst1_lane_u16::<0>(dst_ptr_3 as *mut u16, vreinterpret_u16_u8(px_83));
+                            vst1_lane_u8::<2>(dst_ptr_3.add(2), px_83);
+                        }
+                    }
+                }};
+            }
+
+            // Moves the window on from pixel `$x`, with `$next` as the pixels
+            // coming in.
+            macro_rules! slide {
+                ($x:expr, $next:expr) => {{
+                    // subtract previous: it is never the last pixel of its row here
+                    {
+                        let previous_x = ($x as i64 - half_kernel as i64).max(0) as usize;
+                        let previous = previous_x * CN;
+
+                        let s_ptr_0 = src.as_ptr().add(y_src_shift + previous);
+                        let edge_colors_0 = load_u8_wide::<CN>(s_ptr_0);
+
+                        let s_ptr_1 = src
+                            .as_ptr()
+                            .add(y_src_shift + src_stride as usize + previous);
+                        let edge_colors_1 = load_u8_wide::<CN>(s_ptr_1);
+
+                        let s_ptr_2 = src
+                            .as_ptr()
+                            .add(y_src_shift + src_stride as usize * 2 + previous);
+                        let edge_colors_2 = load_u8_wide::<CN>(s_ptr_2);
+
+                        let s_ptr_3 = src
+                            .as_ptr()
+                            .add(y_src_shift + src_stride as usize * 3 + previous);
+                        let edge_colors_3 = load_u8_wide::<CN>(s_ptr_3);
+
+                        store_0 = vsubw_u8(store_0, edge_colors_0);
+                        store_1 = vsubw_u8(store_1, edge_colors_1);
+                        store_2 = vsubw_u8(store_2, edge_colors_2);
+                        store_3 = vsubw_u8(store_3, edge_colors_3);
+                    }
+
+                    // add next
+                    let (next_0, next_1, next_2, next_3) = $next;
+                    store_0 = vaddw_u8(store_0, next_0);
+                    store_1 = vaddw_u8(store_1, next_1);
+                    store_2 = vaddw_u8(store_2, next_2);
+                    store_3 = vaddw_u8(store_3, next_3);
+                }};
+            }
+
+            // while the pixel coming in is not the last one of its row
+            let inner = (width - 1).saturating_sub(half_kernel + 1);
+            for x in 0..inner {
+                write_pixel!(x, true);
+                let next = (x + half_kernel + 1) as usize * CN;
+                slide!(
+                    x,
+                    (
+                        load_u8_wide::<CN>(src.as_ptr().add(y_src_shift + next)),
+                        load_u8_wide::<CN>(
+                            src.as_ptr().add(y_src_shift + src_stride as usize + next)
+                        ),
+                        load_u8_wide::<CN>(
+                            src.as_ptr()
+                                .add(y_src_shift + src_stride as usize * 2 + next)
+                        ),
+                        load_u8_wide::<CN>(
+                            src.as_ptr()
+                                .add(y_src_shift + src_stride as usize * 3 + next)
+                        ),
+                    )
+                );
+            }
+            // the window has reached the row's end: the last pixel keeps coming in
+            for x in inner..width - 1 {
+                write_pixel!(x, true);
+                slide!(x, (last_0, last_1, last_2, last_3));
+            }
+            // the last pixel is written at its own width, and nothing follows it
+            write_pixel!(width - 1, false);
 
             yy += 4;
         }
 
         for y in yy..end_y {
+            // Every pixel but the last one of the row has a neighbour after it in the
+            // row, so a 3 channel pixel is read and written as 4 values there: the
+            // 4th one read is ignored, and the 4th one written is the next pixel's
+            // first, which is written next.
             let y_src_shift = y as usize * src_stride as usize;
             let y_dst_shift = y as usize * dst_stride as usize;
 
             let mut store: uint16x8_t;
             {
                 let s_ptr = src.as_ptr().add(y_src_shift);
-                let edge_colors = load_u8::<CN>(s_ptr);
+                let edge_colors = if width > 1 {
+                    load_u8_wide::<CN>(s_ptr)
+                } else {
+                    load_u8::<CN>(s_ptr)
+                };
                 store = vmull_u8(edge_colors, v_edge_count);
             }
 
@@ -355,7 +435,11 @@ fn box_blur_horizontal_pass_neon_impl_low_rad<const CN: usize>(
                 for x in 1..=half_kernel as usize {
                     let px = x.min(width as usize - 1) * CN;
                     let s_ptr = src.as_ptr().add(y_src_shift + px);
-                    let edge_colors = load_u8::<CN>(s_ptr);
+                    let edge_colors = if x < width as usize - 1 {
+                        load_u8_wide::<CN>(s_ptr)
+                    } else {
+                        load_u8::<CN>(s_ptr)
+                    };
                     store = vaddw_u8(store, edge_colors);
                 }
             }
@@ -368,14 +452,22 @@ fn box_blur_horizontal_pass_neon_impl_low_rad<const CN: usize>(
                 let bytes_offset = y_dst_shift + px;
 
                 let dst_ptr = unsafe_dst.get_ptr(bytes_offset);
-                store_u8_s32::<CN>(dst_ptr, scale_store);
+                if (x as usize) < width as usize - 1 {
+                    store_u8_s32_wide::<CN>(dst_ptr, scale_store);
+                } else {
+                    store_u8_s32::<CN>(dst_ptr, scale_store);
+                }
 
                 // subtract previous
                 {
                     let previous_x = (x as isize - half_kernel as isize).max(0) as usize;
                     let previous = previous_x * CN;
                     let s_ptr = src.as_ptr().add(y_src_shift + previous);
-                    let edge_colors = load_u8::<CN>(s_ptr);
+                    let edge_colors = if previous_x < width as usize - 1 {
+                        load_u8_wide::<CN>(s_ptr)
+                    } else {
+                        load_u8::<CN>(s_ptr)
+                    };
                     store = vsubw_u8(store, edge_colors);
                 }
 
@@ -386,7 +478,11 @@ fn box_blur_horizontal_pass_neon_impl_low_rad<const CN: usize>(
                     let next = next_x * CN;
 
                     let s_ptr = src.as_ptr().add(y_src_shift + next);
-                    let edge_colors = load_u8::<CN>(s_ptr);
+                    let edge_colors = if next_x < width as usize - 1 {
+                        load_u8_wide::<CN>(s_ptr)
+                    } else {
+                        load_u8::<CN>(s_ptr)
+                    };
                     store = vaddw_u8(store, edge_colors);
                 }
             }
@@ -428,18 +524,51 @@ fn box_blur_horizontal_pass_neon_impl<const CN: usize>(
             let mut store_2: uint32x4_t;
             let mut store_3: uint32x4_t;
 
+            // The last pixel of each row, read once. Every other pixel has a neighbour
+            // after it in its row, so a 3 channel pixel is read and written as 4 values
+            // there: the 4th one read is ignored, and the 4th one written is the next
+            // pixel's first, which is written next.
+            let last = (width as usize - 1) * CN;
+            let last_0 = load_u8_u16::<CN>(src.as_ptr().add(y_src_shift + last));
+            let last_1 =
+                load_u8_u16::<CN>(src.as_ptr().add(y_src_shift + src_stride as usize + last));
+            let last_2 = load_u8_u16::<CN>(
+                src.as_ptr()
+                    .add(y_src_shift + src_stride as usize * 2 + last),
+            );
+            let last_3 = load_u8_u16::<CN>(
+                src.as_ptr()
+                    .add(y_src_shift + src_stride as usize * 3 + last),
+            );
+
             {
                 let s_ptr_0 = src.as_ptr().add(y_src_shift);
-                let edge_colors_0 = load_u8_u16::<CN>(s_ptr_0);
+                let edge_colors_0 = if width > 1 {
+                    load_u8_u16_wide::<CN>(s_ptr_0)
+                } else {
+                    last_0
+                };
 
                 let s_ptr_1 = src.as_ptr().add(y_src_shift + src_stride as usize);
-                let edge_colors_1 = load_u8_u16::<CN>(s_ptr_1);
+                let edge_colors_1 = if width > 1 {
+                    load_u8_u16_wide::<CN>(s_ptr_1)
+                } else {
+                    last_1
+                };
 
                 let s_ptr_2 = src.as_ptr().add(y_src_shift + src_stride as usize * 2);
-                let edge_colors_2 = load_u8_u16::<CN>(s_ptr_2);
+                let edge_colors_2 = if width > 1 {
+                    load_u8_u16_wide::<CN>(s_ptr_2)
+                } else {
+                    last_2
+                };
 
                 let s_ptr_3 = src.as_ptr().add(y_src_shift + src_stride as usize * 3);
-                let edge_colors_3 = load_u8_u16::<CN>(s_ptr_3);
+                let edge_colors_3 = if width > 1 {
+                    load_u8_u16_wide::<CN>(s_ptr_3)
+                } else {
+                    last_3
+                };
 
                 store_0 = vmull_u16(edge_colors_0, vget_low_u16(v_edge_count));
                 store_1 = vmull_u16(edge_colors_1, vget_low_u16(v_edge_count));
@@ -452,126 +581,32 @@ fn box_blur_horizontal_pass_neon_impl<const CN: usize>(
                     let px = x.min(width as usize - 1) * CN;
 
                     let s_ptr_0 = src.as_ptr().add(y_src_shift + px);
-                    let edge_colors_0 = load_u8_u16::<CN>(s_ptr_0);
+                    let edge_colors_0 = if x < width as usize - 1 {
+                        load_u8_u16_wide::<CN>(s_ptr_0)
+                    } else {
+                        last_0
+                    };
 
                     let s_ptr_1 = src.as_ptr().add(y_src_shift + src_stride as usize + px);
-                    let edge_colors_1 = load_u8_u16::<CN>(s_ptr_1);
+                    let edge_colors_1 = if x < width as usize - 1 {
+                        load_u8_u16_wide::<CN>(s_ptr_1)
+                    } else {
+                        last_1
+                    };
 
                     let s_ptr_2 = src.as_ptr().add(y_src_shift + src_stride as usize * 2 + px);
-                    let edge_colors_2 = load_u8_u16::<CN>(s_ptr_2);
+                    let edge_colors_2 = if x < width as usize - 1 {
+                        load_u8_u16_wide::<CN>(s_ptr_2)
+                    } else {
+                        last_2
+                    };
 
                     let s_ptr_3 = src.as_ptr().add(y_src_shift + src_stride as usize * 3 + px);
-                    let edge_colors_3 = load_u8_u16::<CN>(s_ptr_3);
-
-                    store_0 = vaddw_u16(store_0, edge_colors_0);
-                    store_1 = vaddw_u16(store_1, edge_colors_1);
-                    store_2 = vaddw_u16(store_2, edge_colors_2);
-                    store_3 = vaddw_u16(store_3, edge_colors_3);
-                }
-            }
-
-            for x in 0..width {
-                let px = x as usize * CN;
-
-                {
-                    let (scale_store0, scale_store1, scale_store2, scale_store3) =
-                        mul_set_v4(store_0, store_1, store_2, store_3, v_weight);
-
-                    let px_160 = vqmovun_s32(scale_store0);
-                    let px_161 = vqmovun_s32(scale_store1);
-                    let px_162 = vqmovun_s32(scale_store2);
-                    let px_163 = vqmovun_s32(scale_store3);
-
-                    let px_80 = vqmovn_u16(vcombine_u16(px_160, px_160));
-                    let px_81 = vqmovn_u16(vcombine_u16(px_161, px_161));
-                    let px_82 = vqmovn_u16(vcombine_u16(px_162, px_162));
-                    let px_83 = vqmovn_u16(vcombine_u16(px_163, px_163));
-
-                    let bytes_offset_0 = y_dst_shift + px;
-                    let bytes_offset_1 = y_dst_shift + dst_stride as usize + px;
-                    let bytes_offset_2 = y_dst_shift + dst_stride as usize * 2 + px;
-                    let bytes_offset_3 = y_dst_shift + dst_stride as usize * 3 + px;
-                    if CN == 4 {
-                        let dst_ptr_0 = unsafe_dst.get_ptr(bytes_offset_0) as *mut u32;
-                        vst1_lane_u32::<0>(dst_ptr_0, vreinterpret_u32_u8(px_80));
-
-                        let dst_ptr_1 = unsafe_dst.get_ptr(bytes_offset_1) as *mut u32;
-                        vst1_lane_u32::<0>(dst_ptr_1, vreinterpret_u32_u8(px_81));
-
-                        let dst_ptr_2 = unsafe_dst.get_ptr(bytes_offset_2) as *mut u32;
-                        vst1_lane_u32::<0>(dst_ptr_2, vreinterpret_u32_u8(px_82));
-
-                        let dst_ptr_3 = unsafe_dst.get_ptr(bytes_offset_3) as *mut u32;
-                        vst1_lane_u32::<0>(dst_ptr_3, vreinterpret_u32_u8(px_83));
+                    let edge_colors_3 = if x < width as usize - 1 {
+                        load_u8_u16_wide::<CN>(s_ptr_3)
                     } else {
-                        let dst_ptr_0 = unsafe_dst.get_ptr(bytes_offset_0);
-                        vst1_lane_u16::<0>(dst_ptr_0 as *mut u16, vreinterpret_u16_u8(px_80));
-                        vst1_lane_u8::<2>(dst_ptr_0.add(2), px_80);
-
-                        let dst_ptr_1 = unsafe_dst.get_ptr(bytes_offset_1);
-                        vst1_lane_u16::<0>(dst_ptr_1 as *mut u16, vreinterpret_u16_u8(px_81));
-                        vst1_lane_u8::<2>(dst_ptr_1.add(2), px_81);
-
-                        let dst_ptr_2 = unsafe_dst.get_ptr(bytes_offset_2);
-                        vst1_lane_u16::<0>(dst_ptr_2 as *mut u16, vreinterpret_u16_u8(px_82));
-                        vst1_lane_u8::<2>(dst_ptr_2.add(2), px_82);
-
-                        let dst_ptr_3 = unsafe_dst.get_ptr(bytes_offset_3);
-                        vst1_lane_u16::<0>(dst_ptr_3 as *mut u16, vreinterpret_u16_u8(px_83));
-                        vst1_lane_u8::<2>(dst_ptr_3.add(2), px_83);
-                    }
-                }
-
-                // subtract previous
-                {
-                    let previous_x = (x as i64 - half_kernel as i64).max(0) as usize;
-                    let previous = previous_x * CN;
-
-                    let s_ptr_0 = src.as_ptr().add(y_src_shift + previous);
-                    let edge_colors_0 = load_u8_u16::<CN>(s_ptr_0);
-
-                    let s_ptr_1 = src
-                        .as_ptr()
-                        .add(y_src_shift + src_stride as usize + previous);
-                    let edge_colors_1 = load_u8_u16::<CN>(s_ptr_1);
-
-                    let s_ptr_2 = src
-                        .as_ptr()
-                        .add(y_src_shift + src_stride as usize * 2 + previous);
-                    let edge_colors_2 = load_u8_u16::<CN>(s_ptr_2);
-
-                    let s_ptr_3 = src
-                        .as_ptr()
-                        .add(y_src_shift + src_stride as usize * 3 + previous);
-                    let edge_colors_3 = load_u8_u16::<CN>(s_ptr_3);
-
-                    store_0 = vsubw_u16(store_0, edge_colors_0);
-                    store_1 = vsubw_u16(store_1, edge_colors_1);
-                    store_2 = vsubw_u16(store_2, edge_colors_2);
-                    store_3 = vsubw_u16(store_3, edge_colors_3);
-                }
-
-                // add next
-                {
-                    let next_x = (x + half_kernel + 1).min(width - 1) as usize;
-
-                    let next = next_x * CN;
-
-                    let s_ptr_0 = src.as_ptr().add(y_src_shift + next);
-                    let edge_colors_0 = load_u8_u16::<CN>(s_ptr_0);
-
-                    let s_ptr_1 = src.as_ptr().add(y_src_shift + src_stride as usize + next);
-                    let edge_colors_1 = load_u8_u16::<CN>(s_ptr_1);
-
-                    let s_ptr_2 = src
-                        .as_ptr()
-                        .add(y_src_shift + src_stride as usize * 2 + next);
-                    let edge_colors_2 = load_u8_u16::<CN>(s_ptr_2);
-
-                    let s_ptr_3 = src
-                        .as_ptr()
-                        .add(y_src_shift + src_stride as usize * 3 + next);
-                    let edge_colors_3 = load_u8_u16::<CN>(s_ptr_3);
+                        last_3
+                    };
 
                     store_0 = vaddw_u16(store_0, edge_colors_0);
                     store_1 = vaddw_u16(store_1, edge_colors_1);
@@ -580,17 +615,152 @@ fn box_blur_horizontal_pass_neon_impl<const CN: usize>(
                 }
             }
 
+            // Writes output pixel `$x` of each row; `$wide` says it has a pixel after it in its row.
+            macro_rules! write_pixel {
+                ($x:expr, $wide:expr) => {{
+                    let px = $x as usize * CN;
+
+                    {
+                        let (scale_store0, scale_store1, scale_store2, scale_store3) =
+                            mul_set_v4(store_0, store_1, store_2, store_3, v_weight);
+
+                        let px_160 = vqmovun_s32(scale_store0);
+                        let px_161 = vqmovun_s32(scale_store1);
+                        let px_162 = vqmovun_s32(scale_store2);
+                        let px_163 = vqmovun_s32(scale_store3);
+
+                        let px_80 = vqmovn_u16(vcombine_u16(px_160, px_160));
+                        let px_81 = vqmovn_u16(vcombine_u16(px_161, px_161));
+                        let px_82 = vqmovn_u16(vcombine_u16(px_162, px_162));
+                        let px_83 = vqmovn_u16(vcombine_u16(px_163, px_163));
+
+                        let bytes_offset_0 = y_dst_shift + px;
+                        let bytes_offset_1 = y_dst_shift + dst_stride as usize + px;
+                        let bytes_offset_2 = y_dst_shift + dst_stride as usize * 2 + px;
+                        let bytes_offset_3 = y_dst_shift + dst_stride as usize * 3 + px;
+                        if CN == 4 || (CN == 3 && $wide) {
+                            let dst_ptr_0 = unsafe_dst.get_ptr(bytes_offset_0) as *mut u32;
+                            vst1_lane_u32::<0>(dst_ptr_0, vreinterpret_u32_u8(px_80));
+
+                            let dst_ptr_1 = unsafe_dst.get_ptr(bytes_offset_1) as *mut u32;
+                            vst1_lane_u32::<0>(dst_ptr_1, vreinterpret_u32_u8(px_81));
+
+                            let dst_ptr_2 = unsafe_dst.get_ptr(bytes_offset_2) as *mut u32;
+                            vst1_lane_u32::<0>(dst_ptr_2, vreinterpret_u32_u8(px_82));
+
+                            let dst_ptr_3 = unsafe_dst.get_ptr(bytes_offset_3) as *mut u32;
+                            vst1_lane_u32::<0>(dst_ptr_3, vreinterpret_u32_u8(px_83));
+                        } else {
+                            let dst_ptr_0 = unsafe_dst.get_ptr(bytes_offset_0);
+                            vst1_lane_u16::<0>(dst_ptr_0 as *mut u16, vreinterpret_u16_u8(px_80));
+                            vst1_lane_u8::<2>(dst_ptr_0.add(2), px_80);
+
+                            let dst_ptr_1 = unsafe_dst.get_ptr(bytes_offset_1);
+                            vst1_lane_u16::<0>(dst_ptr_1 as *mut u16, vreinterpret_u16_u8(px_81));
+                            vst1_lane_u8::<2>(dst_ptr_1.add(2), px_81);
+
+                            let dst_ptr_2 = unsafe_dst.get_ptr(bytes_offset_2);
+                            vst1_lane_u16::<0>(dst_ptr_2 as *mut u16, vreinterpret_u16_u8(px_82));
+                            vst1_lane_u8::<2>(dst_ptr_2.add(2), px_82);
+
+                            let dst_ptr_3 = unsafe_dst.get_ptr(bytes_offset_3);
+                            vst1_lane_u16::<0>(dst_ptr_3 as *mut u16, vreinterpret_u16_u8(px_83));
+                            vst1_lane_u8::<2>(dst_ptr_3.add(2), px_83);
+                        }
+                    }
+                }};
+            }
+
+            // Moves the window on from pixel `$x`, with `$next` as the pixels coming in.
+            macro_rules! slide {
+                ($x:expr, $next:expr) => {{
+                    // subtract previous: it is never the last pixel of its row here
+                    {
+                        let previous_x = ($x as i64 - half_kernel as i64).max(0) as usize;
+                        let previous = previous_x * CN;
+
+                        let s_ptr_0 = src.as_ptr().add(y_src_shift + previous);
+                        let edge_colors_0 = load_u8_u16_wide::<CN>(s_ptr_0);
+
+                        let s_ptr_1 = src
+                            .as_ptr()
+                            .add(y_src_shift + src_stride as usize + previous);
+                        let edge_colors_1 = load_u8_u16_wide::<CN>(s_ptr_1);
+
+                        let s_ptr_2 = src
+                            .as_ptr()
+                            .add(y_src_shift + src_stride as usize * 2 + previous);
+                        let edge_colors_2 = load_u8_u16_wide::<CN>(s_ptr_2);
+
+                        let s_ptr_3 = src
+                            .as_ptr()
+                            .add(y_src_shift + src_stride as usize * 3 + previous);
+                        let edge_colors_3 = load_u8_u16_wide::<CN>(s_ptr_3);
+
+                        store_0 = vsubw_u16(store_0, edge_colors_0);
+                        store_1 = vsubw_u16(store_1, edge_colors_1);
+                        store_2 = vsubw_u16(store_2, edge_colors_2);
+                        store_3 = vsubw_u16(store_3, edge_colors_3);
+                    }
+
+                    // add next
+                    let (next_0, next_1, next_2, next_3) = $next;
+                    store_0 = vaddw_u16(store_0, next_0);
+                    store_1 = vaddw_u16(store_1, next_1);
+                    store_2 = vaddw_u16(store_2, next_2);
+                    store_3 = vaddw_u16(store_3, next_3);
+                }};
+            }
+
+            // while the pixel coming in is not the last one of its row
+            let inner = (width - 1).saturating_sub(half_kernel + 1);
+            for x in 0..inner {
+                write_pixel!(x, true);
+                let next = (x + half_kernel + 1) as usize * CN;
+                slide!(
+                    x,
+                    (
+                        load_u8_u16_wide::<CN>(src.as_ptr().add(y_src_shift + next)),
+                        load_u8_u16_wide::<CN>(
+                            src.as_ptr().add(y_src_shift + src_stride as usize + next)
+                        ),
+                        load_u8_u16_wide::<CN>(
+                            src.as_ptr()
+                                .add(y_src_shift + src_stride as usize * 2 + next)
+                        ),
+                        load_u8_u16_wide::<CN>(
+                            src.as_ptr()
+                                .add(y_src_shift + src_stride as usize * 3 + next)
+                        ),
+                    )
+                );
+            }
+            // the window has reached the row's end: the last pixel keeps coming in
+            for x in inner..width - 1 {
+                write_pixel!(x, true);
+                slide!(x, (last_0, last_1, last_2, last_3));
+            }
+            // the last pixel is written at its own width, and nothing follows it
+            write_pixel!(width - 1, false);
             yy += 4;
         }
 
         for y in yy..end_y {
+            // Every pixel but the last one of the row has a neighbour after it in the
+            // row, so a 3 channel pixel is read and written as 4 values there: the
+            // 4th one read is ignored, and the 4th one written is the next pixel's
+            // first, which is written next.
             let y_src_shift = y as usize * src_stride as usize;
             let y_dst_shift = y as usize * dst_stride as usize;
 
             let mut store: uint32x4_t;
             {
                 let s_ptr = src.as_ptr().add(y_src_shift);
-                let edge_colors = load_u8_u16::<CN>(s_ptr);
+                let edge_colors = if width > 1 {
+                    load_u8_u16_wide::<CN>(s_ptr)
+                } else {
+                    load_u8_u16::<CN>(s_ptr)
+                };
                 store = vmull_u16(edge_colors, vget_low_u16(v_edge_count));
             }
 
@@ -598,7 +768,11 @@ fn box_blur_horizontal_pass_neon_impl<const CN: usize>(
                 for x in 1..=half_kernel as usize {
                     let px = x.min(width as usize - 1) * CN;
                     let s_ptr = src.as_ptr().add(y_src_shift + px);
-                    let edge_colors = load_u8_u16::<CN>(s_ptr);
+                    let edge_colors = if x < width as usize - 1 {
+                        load_u8_u16_wide::<CN>(s_ptr)
+                    } else {
+                        load_u8_u16::<CN>(s_ptr)
+                    };
                     store = vaddw_u16(store, edge_colors);
                 }
             }
@@ -611,7 +785,11 @@ fn box_blur_horizontal_pass_neon_impl<const CN: usize>(
                 let bytes_offset = y_dst_shift + px;
                 {
                     let dst_ptr = unsafe_dst.get_ptr(bytes_offset);
-                    store_u8_s32::<CN>(dst_ptr, scale_store);
+                    if (x as usize) < width as usize - 1 {
+                        store_u8_s32_wide::<CN>(dst_ptr, scale_store);
+                    } else {
+                        store_u8_s32::<CN>(dst_ptr, scale_store);
+                    }
                 }
 
                 // subtract previous
@@ -619,7 +797,11 @@ fn box_blur_horizontal_pass_neon_impl<const CN: usize>(
                     let previous_x = (x as isize - half_kernel as isize).max(0) as usize;
                     let previous = previous_x * CN;
                     let s_ptr = src.as_ptr().add(y_src_shift + previous);
-                    let edge_colors = load_u8_u16::<CN>(s_ptr);
+                    let edge_colors = if previous_x < width as usize - 1 {
+                        load_u8_u16_wide::<CN>(s_ptr)
+                    } else {
+                        load_u8_u16::<CN>(s_ptr)
+                    };
                     store = vsubw_u16(store, edge_colors);
                 }
 
@@ -630,7 +812,11 @@ fn box_blur_horizontal_pass_neon_impl<const CN: usize>(
                     let next = next_x * CN;
 
                     let s_ptr = src.as_ptr().add(y_src_shift + next);
-                    let edge_colors = load_u8_u16::<CN>(s_ptr);
+                    let edge_colors = if next_x < width as usize - 1 {
+                        load_u8_u16_wide::<CN>(s_ptr)
+                    } else {
+                        load_u8_u16::<CN>(s_ptr)
+                    };
                     store = vaddw_u16(store, edge_colors);
                 }
             }

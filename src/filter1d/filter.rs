@@ -135,13 +135,15 @@ where
         threading_policy.thread_count(image_size.width as u32, image_size.height as u32) as u32;
     let pool = novtb::ThreadPool::new(thread_count as usize);
 
-    let mut transient_image = vec![T::default(); image_size.width * image_size.height * N];
+    let src_stride = spread_row_stride::<T>(image_size.width * N);
+    let mut transient_image = vec![T::default(); src_stride.safe_mul(image_size.height)?];
 
     let row_handler = T::get_row_handler::<N>(is_row_kernel_symmetrical);
 
     transient_image
-        .tb_par_chunks_exact_mut(image_size.width * N)
+        .tb_par_chunks_exact_mut(src_stride)
         .for_each_enumerated(&pool, |y, dst_row| {
+            let dst_row = &mut dst_row[..image_size.width * N];
             let pad_w = scanned_row_kernel.len() / 2;
             let (row, arena_width) = make_arena_row::<T, N>(
                 image,
@@ -173,6 +175,7 @@ where
     let column_arena_k = make_arena_columns::<T, N>(
         transient_image.as_slice(),
         image_size,
+        src_stride,
         column_kernel_shape,
         edge_modes.vertical,
         border_pixel,
@@ -188,7 +191,6 @@ where
     let column_handler = T::get_column_handler(is_column_kernel_symmetrical);
     let _column_multiple_rows = T::get_column_handler_multiple_rows(is_column_kernel_symmetrical);
 
-    let src_stride = image_size.width * N;
     let dst_stride = destination.row_stride() as usize;
 
     let mut _dest_slice = destination.projected_channels(N);
@@ -395,6 +397,7 @@ impl<P: Copy, const N: usize> EdgeRowWriter<P, N> {
     }
 
     /// Writes into ring `slot` the row that a vertical tap reads at `read_y`.
+    /// Slots are `row_stride` apart and hold `row_len` elements each.
     ///
     /// `filter_row` runs the horizontal pass for an image row. It is skipped
     /// when the row resolves to the one filtered just before, which is every
@@ -403,6 +406,7 @@ impl<P: Copy, const N: usize> EdgeRowWriter<P, N> {
         &mut self,
         buffer: &mut [P],
         row_stride: usize,
+        row_len: usize,
         slot: usize,
         read_y: i64,
         mut filter_row: impl FnMut(usize, &mut [P]) -> Result<(), BlurError>,
@@ -410,7 +414,7 @@ impl<P: Copy, const N: usize> EdgeRowWriter<P, N> {
         let dst_start = slot * row_stride;
         let in_bounds = read_y >= 0 && read_y < self.height;
         if !in_bounds && self.vertical_mode == EdgeMode::Constant {
-            let dst = &mut buffer[dst_start..dst_start + row_stride];
+            let dst = &mut buffer[dst_start..dst_start + row_len];
             for pixel in dst.as_chunks_mut::<N>().0.iter_mut() {
                 *pixel = self.border_pixel;
             }
@@ -428,10 +432,10 @@ impl<P: Copy, const N: usize> EdgeRowWriter<P, N> {
             Some((y, last_slot)) if y == source_y => {
                 if last_slot != slot {
                     let src_start = last_slot * row_stride;
-                    buffer.copy_within(src_start..src_start + row_stride, dst_start);
+                    buffer.copy_within(src_start..src_start + row_len, dst_start);
                 }
             }
-            _ => filter_row(source_y, &mut buffer[dst_start..dst_start + row_stride])?,
+            _ => filter_row(source_y, &mut buffer[dst_start..dst_start + row_len])?,
         }
         self.last_filtered = Some((source_y, slot));
         Ok(())
@@ -532,6 +536,7 @@ where
     let column_handler = T::get_column_handler(is_column_kernel_symmetrical);
 
     let row_stride = image_size.width * N;
+    let slot_stride = spread_row_stride::<T>(row_stride);
 
     let dest_stride = destination.row_stride() as usize;
 
@@ -548,7 +553,7 @@ where
     // Filters `rows_count` output rows starting at image row `source_y`.
     let filter_tile =
         |source_y: usize, rows_count: usize, dst_rows: &mut [T]| -> Result<(), BlurError> {
-            let mut buffer = vec![T::default(); row_stride * column_kernel_len];
+            let mut buffer = vec![T::default(); slot_stride * column_kernel_len];
 
             let pad_w = scanned_row_kernel.len() / 2;
             let mut row_buffer = vec![T::default(); image_size.width * N + pad_w * 2 * N];
@@ -573,21 +578,35 @@ where
             // the row that completes the first window
             for slot in 1..=half_kernel {
                 let read_y = source_y as i64 + slot as i64 - half_kernel as i64 - 1;
-                rows.write(&mut buffer, row_stride, slot, read_y, &mut filter_row)?;
+                rows.write(
+                    &mut buffer,
+                    slot_stride,
+                    row_stride,
+                    slot,
+                    read_y,
+                    &mut filter_row,
+                )?;
             }
 
             let mut start_ky = (half_kernel + 1) % column_kernel_len;
 
             for dy in 0..rows_count + half_kernel {
                 let read_y = (source_y + dy) as i64;
-                rows.write(&mut buffer, row_stride, start_ky, read_y, &mut filter_row)?;
+                rows.write(
+                    &mut buffer,
+                    slot_stride,
+                    row_stride,
+                    start_ky,
+                    read_y,
+                    &mut filter_row,
+                )?;
 
                 if dy >= half_kernel {
                     let mut brows = vec![image.data.as_ref(); column_kernel_len];
 
                     for (i, brow) in brows.iter_mut().enumerate() {
                         let ky = (i + start_ky + 1) % column_kernel_len;
-                        *brow = &buffer[ky * row_stride..(ky + 1) * row_stride];
+                        *brow = &buffer[ky * slot_stride..ky * slot_stride + row_stride];
                     }
 
                     let dy = dy - half_kernel;
@@ -626,6 +645,31 @@ where
     Ok(())
 }
 
+/// Spacing, in elements, of the rows in a buffer that a vertical pass reads.
+///
+/// A vertical pass reads the same offset of every row under the kernel. Rows
+/// spaced by a multiple of a large power of two bytes share cache sets there:
+/// a 4096 px RGBA row is exactly one way of a 128 KiB 8-way L1, so a tall
+/// kernel keeps evicting its own rows. With an odd number of 64-byte blocks
+/// between them, consecutive rows go over every set instead.
+///
+/// Short rows are left as they are: there is little to evict, and small
+/// buffers stay on the stack.
+pub(crate) fn spread_row_stride<T>(row_len: usize) -> usize {
+    const BLOCK: usize = 64;
+    const SHORTEST_ROW: usize = 512;
+    let size = size_of::<T>();
+    if size == 0 || !BLOCK.is_multiple_of(size) {
+        return row_len;
+    }
+    match row_len.checked_mul(size) {
+        Some(bytes) if bytes >= SHORTEST_ROW => (bytes.div_ceil(BLOCK) | 1)
+            .checked_mul(BLOCK)
+            .map_or(row_len, |bytes| bytes / size),
+        _ => row_len,
+    }
+}
+
 pub(crate) fn create_brows<'a, T>(
     image_size: ImageSize,
     column_kernel_shape: KernelShape,
@@ -649,4 +693,37 @@ pub(crate) fn create_brows<'a, T>(
         }
     }
     brows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::spread_row_stride;
+    use num_complex::Complex;
+
+    #[test]
+    fn long_rows_are_an_odd_number_of_blocks_apart() {
+        fn check<T>() {
+            let size = size_of::<T>();
+            for row_len in 1..5000usize {
+                let stride = spread_row_stride::<T>(row_len);
+                let bytes = row_len * size;
+                if bytes < 512 {
+                    assert_eq!(stride, row_len);
+                    continue;
+                }
+                assert!(stride >= row_len);
+                assert!((stride - row_len) * size < 128);
+                assert_eq!(stride * size % 64, 0);
+                assert_eq!(stride * size / 64 % 2, 1);
+            }
+        }
+        check::<u8>();
+        check::<u16>();
+        check::<f32>();
+        check::<Complex<f32>>();
+        check::<Complex<f64>>();
+        // No whole number of these makes a block.
+        assert_eq!(spread_row_stride::<[u8; 3]>(4096), 4096);
+        assert_eq!(spread_row_stride::<u8>(usize::MAX), usize::MAX);
+    }
 }

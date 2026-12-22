@@ -29,7 +29,9 @@
 #![forbid(unsafe_code)]
 use crate::edge_mode::BorderHandle;
 use crate::filter1d::arena::{Arena, make_arena_columns, write_arena_row};
-use crate::filter1d::filter::{EdgeRowWriter, create_brows, vertical_border_pixel};
+use crate::filter1d::filter::{
+    EdgeRowWriter, create_brows, spread_row_stride, vertical_border_pixel,
+};
 use crate::filter1d::filter_1d_column_handler_approx::BuildColumnHandlerApprox;
 use crate::filter1d::filter_1d_row_handler_approx::{
     Filter1DRowHandlerApprox, ResolveRowHandlerApprox,
@@ -177,12 +179,13 @@ where
         threading_policy.thread_count(image_size.width as u32, image_size.height as u32) as u32;
     let pool = novtb::ThreadPool::new(thread_count as usize);
 
-    let mut transient_image = vec![T::default(); image_size.width * image_size.height * N];
+    let src_stride = spread_row_stride::<T>(image_size.width * N);
+    let mut transient_image = vec![T::default(); src_stride.safe_mul(image_size.height)?];
 
     let row_handler =
         T::get_row_handler_apr::<N>(is_row_kernel_symmetric, scanned_row_kernel.as_slice());
     transient_image
-        .tb_par_chunks_exact_mut(image_size.width * N)
+        .tb_par_chunks_exact_mut(src_stride)
         .for_each_enumerated_with_context(
             &pool,
             || {
@@ -194,6 +197,7 @@ where
                 }
             },
             |y, ctx, dst_row| {
+                let dst_row = &mut dst_row[..image_size.width * N];
                 let pad_w = scanned_row_kernel.len() / 2;
                 write_arena_row::<T, N>(
                     &mut ctx.arena,
@@ -226,6 +230,7 @@ where
     let column_arena_k = make_arena_columns::<T, N>(
         transient_image.as_slice(),
         image_size,
+        src_stride,
         column_kernel_shape,
         edge_modes.vertical,
         border_pixel,
@@ -236,7 +241,6 @@ where
 
     let pad_h = column_kernel_shape.height / 2;
     let column_handler = T::build_column_handler(is_column_kernel_symmetric, &scaled_column_kernel);
-    let src_stride = image_size.width * N;
     let dst_stride = destination.row_stride() as usize;
 
     let mut _dest_slice = destination.projected_channels(N);
@@ -526,6 +530,7 @@ where
     let column_handler = T::build_column_handler(is_column_kernel_symmetric, &scaled_column_kernel);
 
     let row_stride = image_size.width * N;
+    let slot_stride = spread_row_stride::<T>(row_stride);
 
     let dest_stride = destination.row_stride() as usize;
 
@@ -573,14 +578,28 @@ where
         // the row that completes the first window
         for slot in 1..=half_kernel {
             let read_y = source_y as i64 + slot as i64 - half_kernel as i64 - 1;
-            rows.write(buffer, row_stride, slot, read_y, &mut filter_row)?;
+            rows.write(
+                buffer,
+                slot_stride,
+                row_stride,
+                slot,
+                read_y,
+                &mut filter_row,
+            )?;
         }
 
         let mut start_ky = (half_kernel + 1) % column_kernel_len;
 
         for dy in 0..rows_count + half_kernel {
             let read_y = (source_y + dy) as i64;
-            rows.write(buffer, row_stride, start_ky, read_y, &mut filter_row)?;
+            rows.write(
+                buffer,
+                slot_stride,
+                row_stride,
+                start_ky,
+                read_y,
+                &mut filter_row,
+            )?;
 
             if dy >= half_kernel {
                 let mut brows_stack =
@@ -588,7 +607,7 @@ where
                 let brows_storage = brows_stack.as_mut_slice();
                 for (i, brow) in brows_storage.iter_mut().enumerate() {
                     let ky = (i + start_ky + 1) % column_kernel_len;
-                    *brow = &buffer[ky * row_stride..(ky + 1) * row_stride];
+                    *brow = &buffer[ky * slot_stride..ky * slot_stride + row_stride];
                 }
 
                 let dy = dy - half_kernel;
@@ -616,7 +635,7 @@ where
             .for_each_enumerated_with_context(
                 &pool,
                 || RowContextSmall {
-                    scratch: ScratchBuffer::<T, 4096>::new(row_stride * column_kernel_len),
+                    scratch: ScratchBuffer::<T, 4096>::new(slot_stride * column_kernel_len),
                     row_buffer: CowScratch::new(),
                 },
                 |cy, ctx, dst_rows| {
@@ -633,7 +652,7 @@ where
                 },
             );
     } else {
-        let mut scratch_buffer = ScratchBuffer::<T, 4096>::new(row_stride * column_kernel_len);
+        let mut scratch_buffer = ScratchBuffer::<T, 4096>::new(slot_stride * column_kernel_len);
         let mut row_buffer: CowScratch<T, 4096> = CowScratch::new();
         filter_tile(
             0,

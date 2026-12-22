@@ -32,6 +32,8 @@ mod horizontal_f16;
 mod horizontal_f32;
 #[cfg(feature = "rdm")]
 mod horizontal_q0_31;
+mod rows_float;
+mod rows_u8;
 mod vertical;
 #[cfg(feature = "nightly_f16")]
 mod vertical_f16;

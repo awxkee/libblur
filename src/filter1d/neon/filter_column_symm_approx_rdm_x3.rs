@@ -142,7 +142,10 @@ unsafe fn executor_unit(
             cx += 32;
         }
 
-        while cx + 16 < image_width {
+        // The vector loops round after every tap and the scalar tail rounds once, so
+        // the two can differ by one. Which elements reach the tail has to match
+        // `filter_column_symm_neon_u8_i32_rdm`, hence `<=` here and `<` around it.
+        while cx + 16 <= image_width {
             let v_src0 = ref0.get_unchecked(cx..);
             let v_src1 = ref1.get_unchecked(cx..);
             let v_src2 = ref2.get_unchecked(cx..);

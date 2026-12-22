@@ -38,20 +38,31 @@ use num_traits::AsPrimitive;
 use num_traits::cast::FromPrimitive;
 use std::fmt::Debug;
 
+/// The widest kernel a box pass takes; a wider one is blurred as this one.
+///
+/// A window of this many 16-bit samples still sums up in 31 bits, which is
+/// what the passes keep a sum in, and the work of a pass and the rows it
+/// holds grow with the kernel.
+const MAX_BOX_KERNEL: u32 = 32767;
+
+/// The largest sigma of the blurs made of box passes; a larger one is blurred
+/// as this one. Its boxes stay below [MAX_BOX_KERNEL].
+const MAX_CLT_SIGMA: f32 = 10000.;
+
 /// Both kernels are expected to be odd.
 #[derive(Copy, Clone, Debug)]
 pub struct BoxBlurParameters {
-    /// X-axis kernel size
+    /// X-axis kernel size, 32767 at most: a wider kernel is taken as 32767.
     pub x_axis_kernel: u32,
-    /// Y-axis kernel size
+    /// Y-axis kernel size, 32767 at most: a wider kernel is taken as 32767.
     pub y_axis_kernel: u32,
 }
 
 /// Central limit theorem based blurs parameters.
 pub struct CLTParameters {
-    /// X-axis sigma
+    /// X-axis sigma, 10000 at most: a larger sigma is taken as 10000.
     pub x_sigma: f32,
-    /// Y-axis sigma
+    /// Y-axis sigma, 10000 at most: a larger sigma is taken as 10000.
     pub y_sigma: f32,
 }
 
@@ -64,10 +75,11 @@ impl CLTParameters {
     }
 
     fn validate(&self) -> Result<(), BlurError> {
-        if self.x_sigma <= 0. {
-            return Err(BlurError::NegativeOrZeroSigma);
+        // a NaN is neither: no kernel can be made of it, or of an infinity
+        if !self.x_sigma.is_finite() || !self.y_sigma.is_finite() {
+            return Err(BlurError::InvalidArguments);
         }
-        if self.y_sigma <= 0. {
+        if self.x_sigma <= 0. || self.y_sigma <= 0. {
             return Err(BlurError::NegativeOrZeroSigma);
         }
         Ok(())
@@ -80,6 +92,14 @@ impl BoxBlurParameters {
         BoxBlurParameters {
             x_axis_kernel: kernel,
             y_axis_kernel: kernel,
+        }
+    }
+
+    /// The kernels no wider than [MAX_BOX_KERNEL].
+    fn capped(self) -> BoxBlurParameters {
+        BoxBlurParameters {
+            x_axis_kernel: self.x_axis_kernel.min(MAX_BOX_KERNEL),
+            y_axis_kernel: self.y_axis_kernel.min(MAX_BOX_KERNEL),
         }
     }
 
@@ -129,8 +149,8 @@ fn box_blur_horizontal_pass_impl<T, J, const CN: usize>(
     let weight = 1f32 / (radius * 2 + 1) as f32;
 
     for y in start_y..end_y {
-        let y_src_shift = (y * src_stride) as usize;
-        let y_dst_shift = (y * dst_stride) as usize;
+        let y_src_shift = y as usize * src_stride as usize;
+        let y_dst_shift = y as usize * dst_stride as usize;
 
         let dst_row = unsafe {
             std::slice::from_raw_parts_mut(unsafe_dst.get_ptr(y_dst_shift), width as usize * CN)
@@ -235,6 +255,12 @@ fn box_blur_horizontal_pass_impl<T, J, const CN: usize>(
 }
 
 trait BoxBlurHorizontalPass<T> {
+    /// Rows the pass of this CPU is best given at once: above 1 when a call
+    /// for one row is slower by the row than a call for that many.
+    fn horizontal_rows<const CN: usize>() -> usize {
+        1
+    }
+
     #[allow(clippy::type_complexity)]
     fn get_horizontal_pass<const CN: usize>() -> fn(
         src: &[T],
@@ -311,6 +337,22 @@ impl BoxBlurHorizontalPass<u16> for u16 {
 }
 
 impl BoxBlurHorizontalPass<u8> for u8 {
+    fn horizontal_rows<const CN: usize>() -> usize {
+        #[cfg(any(
+            all(target_arch = "aarch64", feature = "neon"),
+            all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse")
+        ))]
+        if CN == 1 && crate::box_filter::plane_rows::available() {
+            // SVE2 takes the pass before these vectors do
+            #[cfg(all(target_arch = "aarch64", feature = "sve"))]
+            if std::arch::is_aarch64_feature_detected!("sve2") {
+                return 1;
+            }
+            return crate::box_filter::plane_rows::ROWS;
+        }
+        1
+    }
+
     #[allow(clippy::type_complexity)]
     fn get_horizontal_pass<const CN: usize>()
     -> fn(&[u8], u32, &UnsafeSlice<u8>, u32, u32, u32, u32, u32) {
@@ -330,6 +372,13 @@ impl BoxBlurHorizontalPass<u8> for u8 {
                 use crate::box_filter::sve::box_blur_horizontal_pass_sve;
                 return box_blur_horizontal_pass_sve::<CN>;
             }
+        }
+        #[cfg(any(
+            all(target_arch = "aarch64", feature = "neon"),
+            all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse")
+        ))]
+        if CN == 1 && crate::box_filter::plane_rows::available() {
+            return plane_rows_horizontal_pass;
         }
         if CN >= 3 {
             #[cfg(all(target_arch = "aarch64", feature = "neon"))]
@@ -363,6 +412,34 @@ impl BoxBlurHorizontalPass<u8> for u8 {
     }
 }
 
+/// One channel of `u8`, eight rows at a time; the generic pass for what is left.
+#[cfg(any(
+    all(target_arch = "aarch64", feature = "neon"),
+    all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse")
+))]
+fn plane_rows_horizontal_pass(
+    src: &[u8],
+    src_stride: u32,
+    unsafe_dst: &UnsafeSlice<u8>,
+    dst_stride: u32,
+    width: u32,
+    radius: u32,
+    start_y: u32,
+    end_y: u32,
+) {
+    crate::box_filter::plane_rows::box_blur_horizontal_pass_plane(
+        src,
+        src_stride,
+        unsafe_dst,
+        dst_stride,
+        width,
+        radius,
+        start_y,
+        end_y,
+        box_blur_horizontal_pass_impl::<u8, u32, 1>,
+    );
+}
+
 #[allow(clippy::type_complexity)]
 fn box_blur_horizontal_pass<
     T: FromPrimitive
@@ -386,13 +463,13 @@ fn box_blur_horizontal_pass<
     width: u32,
     height: u32,
     radius: u32,
-    thread_count: u32,
+    pool: &novtb::ThreadPool,
 ) where
     f32: ToStorage<T>,
 {
     let _dispatcher_horizontal = T::get_horizontal_pass::<CN>();
     let unsafe_dst = UnsafeSlice::new(dst);
-    let pool = novtb::ThreadPool::new(thread_count as usize);
+    let thread_count = pool.thread_count() as u32;
     pool.parallel_for(|thread_index| {
         let segment_size = height / thread_count;
         let start_y = thread_index as u32 * segment_size;
@@ -632,14 +709,14 @@ fn box_blur_vertical_pass<
     width: u32,
     height: u32,
     radius: u32,
-    thread_count: u32,
+    pool: &novtb::ThreadPool,
 ) where
     f32: ToStorage<T>,
 {
     let _dispatcher_vertical = T::get_box_vertical_pass();
     let unsafe_dst = UnsafeSlice::new(dst);
 
-    let pool = novtb::ThreadPool::new(thread_count as usize);
+    let thread_count = pool.thread_count() as u32;
     pool.parallel_for(|thread_index| {
         let total_width = width as usize * CN;
         let segment_size = total_width / thread_count as usize;
@@ -672,9 +749,14 @@ trait RingBufferHandler<T> {
         width: u32,
         height: u32,
         parameters: BoxBlurParameters,
-        thread_count: u32,
+        pool: &novtb::ThreadPool,
     ) -> Result<(), BlurError>;
     const BOX_RING_IN_SINGLE_THREAD: bool;
+    /// Size in bytes of the image from which the ring is used on one thread
+    /// too, and at any radius its tiles can afford: without the ring the
+    /// rows blurred along x go to a second image, and one this large costs
+    /// more to bring in than the ring does. `usize::MAX` for never.
+    const BOX_RING_FROM_BYTES: usize = usize::MAX;
 }
 
 impl RingBufferHandler<u8> for u8 {
@@ -686,23 +768,21 @@ impl RingBufferHandler<u8> for u8 {
         width: u32,
         height: u32,
         parameters: BoxBlurParameters,
-        thread_count: u32,
+        pool: &novtb::ThreadPool,
     ) -> Result<(), BlurError>
     where
         (): VRowSum<u8, u32>,
     {
         ring_box_filter::<u8, u32, CN>(
-            src,
-            src_stride,
-            dst,
-            dst_stride,
-            width,
-            height,
-            parameters,
-            thread_count,
+            src, src_stride, dst, dst_stride, width, height, parameters, pool,
         )
     }
     const BOX_RING_IN_SINGLE_THREAD: bool = false;
+    // On x86 with Linux the second image is paid for in page faults; with
+    // AVX2 a 7 MB one was still 25% faster than the ring for 4 channels, a
+    // 14 MB one 40% slower. Apple's ARM cores showed no such step.
+    #[cfg(not(target_arch = "aarch64"))]
+    const BOX_RING_FROM_BYTES: usize = 8 << 20;
 }
 
 impl RingBufferHandler<u16> for u16 {
@@ -714,26 +794,21 @@ impl RingBufferHandler<u16> for u16 {
         width: u32,
         height: u32,
         parameters: BoxBlurParameters,
-        thread_count: u32,
+        pool: &novtb::ThreadPool,
     ) -> Result<(), BlurError>
     where
         (): VRowSum<u16, u32>,
     {
         ring_box_filter::<u16, u32, CN>(
-            src,
-            src_stride,
-            dst,
-            dst_stride,
-            width,
-            height,
-            parameters,
-            thread_count,
+            src, src_stride, dst, dst_stride, width, height, parameters, pool,
         )
     }
     #[cfg(target_arch = "aarch64")]
     const BOX_RING_IN_SINGLE_THREAD: bool = false;
     #[cfg(not(target_arch = "aarch64"))]
     const BOX_RING_IN_SINGLE_THREAD: bool = true;
+    #[cfg(not(target_arch = "aarch64"))]
+    const BOX_RING_FROM_BYTES: usize = 8 << 20;
 }
 
 impl RingBufferHandler<f32> for f32 {
@@ -745,23 +820,18 @@ impl RingBufferHandler<f32> for f32 {
         width: u32,
         height: u32,
         parameters: BoxBlurParameters,
-        thread_count: u32,
+        pool: &novtb::ThreadPool,
     ) -> Result<(), BlurError>
     where
         (): VRowSum<f32, f32>,
     {
         ring_box_filter::<f32, f32, CN>(
-            src,
-            src_stride,
-            dst,
-            dst_stride,
-            width,
-            height,
-            parameters,
-            thread_count,
+            src, src_stride, dst, dst_stride, width, height, parameters, pool,
         )
     }
     const BOX_RING_IN_SINGLE_THREAD: bool = true;
+    #[cfg(not(target_arch = "aarch64"))]
+    const BOX_RING_FROM_BYTES: usize = 8 << 20;
 }
 
 #[cfg(feature = "nightly_f16")]
@@ -774,20 +844,13 @@ impl RingBufferHandler<f16> for f16 {
         width: u32,
         height: u32,
         parameters: BoxBlurParameters,
-        thread_count: u32,
+        pool: &novtb::ThreadPool,
     ) -> Result<(), BlurError>
     where
         (): VRowSum<f16, f32>,
     {
         ring_box_filter::<f16, f32, CN>(
-            src,
-            src_stride,
-            dst,
-            dst_stride,
-            width,
-            height,
-            parameters,
-            thread_count,
+            src, src_stride, dst, dst_stride, width, height, parameters, pool,
         )
     }
     const BOX_RING_IN_SINGLE_THREAD: bool = true;
@@ -917,6 +980,83 @@ fn ring_vertical_row_summ<
 struct RingContext<J, T> {
     scratch: ScratchBuffer<J, 4096>,
     buffer: Vec<T>,
+    rows: HorizontalRows<T>,
+}
+
+/// What the horizontal pass of a ring filter reads and how it runs.
+#[allow(clippy::type_complexity)]
+struct HorizontalSource<'a, T> {
+    handler: fn(&[T], u32, &UnsafeSlice<T>, u32, u32, u32, u32, u32),
+    src: &'a [T],
+    src_stride: u32,
+    width: u32,
+    height: usize,
+    radius: u32,
+    /// values in a row
+    row_len: usize,
+    /// see [BoxBlurHorizontalPass::horizontal_rows]
+    batch: usize,
+}
+
+/// Rows of the horizontal pass for a ring, which takes them one by one. Where
+/// the pass is faster on several rows at once, that many are made ahead and
+/// kept here until the ring asks for them.
+struct HorizontalRows<T> {
+    staged: Vec<T>,
+    /// the first row kept, and how many are
+    first: usize,
+    count: usize,
+}
+
+impl<T: Copy + Default> HorizontalRows<T> {
+    fn new(from: &HorizontalSource<'_, T>) -> Self {
+        let staged = if from.batch > 1 && from.height >= from.batch {
+            vec![T::default(); from.batch * from.row_len]
+        } else {
+            Vec::new()
+        };
+        HorizontalRows {
+            staged,
+            first: 0,
+            count: 0,
+        }
+    }
+
+    /// Row `y` of the pass into `slot`.
+    fn fetch(&mut self, from: &HorizontalSource<'_, T>, y: usize, slot: &mut [T]) {
+        let stride = from.src_stride as usize;
+        if self.staged.is_empty() {
+            (from.handler)(
+                &from.src[y * stride..y * stride + from.row_len],
+                from.src_stride,
+                &UnsafeSlice::new(slot),
+                from.row_len as u32,
+                from.width,
+                from.radius,
+                0,
+                1,
+            );
+            return;
+        }
+        if y < self.first || y >= self.first + self.count {
+            // the last rows of the image come with the ones before them
+            let first = y.min(from.height - from.batch);
+            (from.handler)(
+                &from.src[first * stride..],
+                from.src_stride,
+                &UnsafeSlice::new(&mut self.staged),
+                from.row_len as u32,
+                from.width,
+                from.radius,
+                0,
+                from.batch as u32,
+            );
+            self.first = first;
+            self.count = from.batch;
+        }
+        let at = (y - self.first) * from.row_len;
+        slot[..from.row_len].copy_from_slice(&self.staged[at..at + from.row_len]);
+    }
 }
 
 fn ring_box_filter<
@@ -952,57 +1092,58 @@ fn ring_box_filter<
     width: u32,
     height: u32,
     parameters: BoxBlurParameters,
-    thread_count: u32,
+    pool: &novtb::ThreadPool,
 ) -> Result<(), BlurError>
 where
     f32: ToStorage<T>,
     (): VRowSum<T, J>,
 {
+    let thread_count = pool.thread_count();
     let y_kernel_size = parameters.y_axis_kernel as usize;
     let x_radius = parameters.x_radius();
     let y_radius = parameters.y_radius();
     let working_stride = width as usize * CN;
 
-    let horizontal_handler = T::get_horizontal_pass::<CN>();
+    let horizontal = HorizontalSource {
+        handler: T::get_horizontal_pass::<CN>(),
+        src,
+        src_stride,
+        width,
+        height: height as usize,
+        radius: x_radius,
+        row_len: working_stride,
+        batch: T::horizontal_rows::<CN>(),
+    };
     let ring_vsum = <() as VRowSum<T, J>>::ring_vertical_row_summ();
 
     if thread_count > 1 {
-        let tile_size = height as usize / thread_count as usize;
-        let pool = novtb::ThreadPool::new(thread_count as usize);
+        // At least a row a tile, when there are more threads than rows.
+        let tile_size = (height as usize / thread_count).max(1);
         dst.tb_par_chunks_mut(dst_stride as usize * tile_size)
             .for_each_enumerated_with_context(
-                &pool,
+                pool,
                 || {
                     let ring_size = y_kernel_size + 1;
                     RingContext {
                         scratch: ScratchBuffer::<J, 4096>::new(working_stride),
                         buffer: vec![T::default(); working_stride * ring_size],
+                        rows: HorizontalRows::new(&horizontal),
                     }
                 },
                 |cy, ctx, dst_rows| {
                     let source_y = cy * tile_size;
 
                     let working_row = ctx.scratch.as_mut_slice();
+                    // The context is reused when a thread takes more than one tile.
+                    working_row.fill(J::default());
                     let ring_size = y_kernel_size + 1;
                     let buffer = ctx.buffer.as_mut_slice();
+                    let rows = &mut ctx.rows;
 
                     let half_kernel = y_kernel_size / 2;
 
                     if source_y == 0 {
-                        let dst0 = UnsafeSlice::new(&mut buffer[..working_stride]);
-                        let src0 = &src[source_y * src_stride as usize
-                            ..source_y * src_stride as usize + width as usize * CN];
-
-                        horizontal_handler(
-                            src0,
-                            src_stride,
-                            &dst0,
-                            working_stride as u32,
-                            width,
-                            x_radius,
-                            0,
-                            1,
-                        );
+                        rows.fetch(&horizontal, source_y, &mut buffer[..working_stride]);
 
                         let (src_row, rest) = buffer.split_at_mut(working_stride);
                         for dst in rest.chunks_exact_mut(working_stride).take(half_kernel) {
@@ -1019,21 +1160,10 @@ where
                                 .clamp(0, height as i64 - 1)
                                 as usize;
 
-                            let dst0 = UnsafeSlice::new(
+                            rows.fetch(
+                                &horizontal,
+                                s_y,
                                 &mut buffer[src_y * working_stride..(src_y + 1) * working_stride],
-                            );
-                            let src0 = &src[s_y * src_stride as usize
-                                ..s_y * src_stride as usize + width as usize * CN];
-
-                            horizontal_handler(
-                                &src0[..width as usize * CN],
-                                src_stride,
-                                &dst0,
-                                working_stride as u32,
-                                width,
-                                x_radius,
-                                0,
-                                1,
                             );
                         }
                     }
@@ -1044,29 +1174,18 @@ where
 
                     let mut has_warmed_up = false;
 
-                    let rows_count = dst_rows.len() / dst_stride as usize;
+                    // The last row of the image is not padded to the full stride.
+                    let rows_count = dst_rows.len().div_ceil(dst_stride as usize);
 
                     for (y, dy) in (source_y..source_y + rows_count + half_kernel + 1)
                         .zip(0..rows_count + half_kernel + 1)
                     {
                         let new_y = y.min(height as usize - 1);
 
-                        let src0 = &src[new_y * src_stride as usize
-                            ..new_y * src_stride as usize + width as usize * CN];
-
-                        let dst0 = UnsafeSlice::new(
+                        rows.fetch(
+                            &horizontal,
+                            new_y,
                             &mut buffer[start_ky * working_stride..(start_ky + 1) * working_stride],
-                        );
-
-                        horizontal_handler(
-                            src0,
-                            src_stride,
-                            &dst0,
-                            working_stride as u32,
-                            width,
-                            x_radius,
-                            0,
-                            1,
                         );
 
                         if dy > half_kernel {
@@ -1106,18 +1225,8 @@ where
         let ring_size = y_kernel_size + 1;
         let mut buffer = vec![T::default(); working_stride * ring_size];
 
-        let dst0 = UnsafeSlice::new(&mut buffer[..working_stride]);
-
-        horizontal_handler(
-            &src[..width as usize * CN],
-            src_stride,
-            &dst0,
-            working_stride as u32,
-            width,
-            x_radius,
-            0,
-            1,
-        );
+        let mut rows = HorizontalRows::new(&horizontal);
+        rows.fetch(&horizontal, 0, &mut buffer[..working_stride]);
 
         let half_kernel = y_kernel_size / 2;
 
@@ -1137,22 +1246,10 @@ where
         for y in 1..height as usize + half_kernel + 1 {
             let new_y = y.min(height as usize - 1);
 
-            let src0 = &src
-                [new_y * src_stride as usize..new_y * src_stride as usize + width as usize * CN];
-
-            let dst0 = UnsafeSlice::new(
+            rows.fetch(
+                &horizontal,
+                new_y,
                 &mut buffer[start_ky * working_stride..(start_ky + 1) * working_stride],
-            );
-
-            horizontal_handler(
-                src0,
-                src_stride,
-                &dst0,
-                working_stride as u32,
-                width,
-                x_radius,
-                0,
-                1,
             );
 
             if y > half_kernel {
@@ -1214,7 +1311,7 @@ fn box_blur_impl<
     width: u32,
     height: u32,
     parameters: BoxBlurParameters,
-    thread_count: u32,
+    pool: &novtb::ThreadPool,
 ) -> Result<(), BlurError>
 where
     f32: ToStorage<T>,
@@ -1233,30 +1330,73 @@ where
         height as usize,
         CN,
     )?;
-    // Ring buffer is less effective in Single Threaded mode.
-    if parameters.y_radius() < 55 && (thread_count > 1 || T::BOX_RING_IN_SINGLE_THREAD) {
-        return T::box_filter_ring_buffer::<CN>(
+    let parameters = parameters.capped();
+    let working_stride = width as usize * CN;
+    // A kernel of 1 leaves its axis as it is, so only the other pass runs, and
+    // it runs from `src` straight to `dst`. The passes take no radius below 1.
+    let (keep_x, keep_y) = (parameters.x_axis_kernel <= 1, parameters.y_axis_kernel <= 1);
+    if keep_x && keep_y {
+        for (to, from) in dst
+            .chunks_mut(dst_stride as usize)
+            .zip(src.chunks(src_stride as usize))
+            .take(height as usize)
+        {
+            to[..working_stride].copy_from_slice(&from[..working_stride]);
+        }
+        return Ok(());
+    }
+    if keep_y {
+        box_blur_horizontal_pass::<T, CN>(
             src,
             src_stride,
             dst,
             dst_stride,
             width,
             height,
-            parameters,
-            thread_count,
+            parameters.x_radius(),
+            pool,
+        );
+        return Ok(());
+    }
+    if keep_x {
+        box_blur_vertical_pass::<T, CN>(
+            src,
+            src_stride,
+            dst,
+            dst_stride,
+            width,
+            height,
+            parameters.y_radius(),
+            pool,
+        );
+        return Ok(());
+    }
+    let threads = pool.thread_count();
+    let y_radius = parameters.y_radius() as usize;
+    let large = working_stride * height as usize * size_of::<T>() >= T::BOX_RING_FROM_BYTES;
+    let ring = if y_radius < 55 {
+        // Ring buffer is less effective in Single Threaded mode.
+        threads > 1 || T::BOX_RING_IN_SINGLE_THREAD || large
+    } else {
+        // Each tile first blurs the `y_radius` rows above it along x: a
+        // quarter more work at the most.
+        large && y_radius * threads * 4 <= height as usize
+    };
+    if ring {
+        return T::box_filter_ring_buffer::<CN>(
+            src, src_stride, dst, dst_stride, width, height, parameters, pool,
         );
     }
-    let working_stride = width as usize * CN;
     let mut transient: Vec<T> = vec![T::default(); working_stride * height as usize];
     box_blur_horizontal_pass::<T, CN>(
         src,
         src_stride,
         &mut transient,
-        dst_stride,
+        working_stride as u32,
         width,
         height,
         parameters.x_radius(),
-        thread_count,
+        pool,
     );
 
     box_blur_vertical_pass::<T, CN>(
@@ -1267,7 +1407,7 @@ where
         width,
         height,
         parameters.y_radius(),
-        thread_count,
+        pool,
     );
 
     Ok(())
@@ -1302,14 +1442,14 @@ pub fn box_blur(
     }
     let width = image.width;
     let height = image.height;
-    let thread_count = threading_policy.thread_count(width, height) as u32;
+    let pool = novtb::ThreadPool::new(threading_policy.thread_count(width, height));
     let _dispatcher = match image.channels {
         FastBlurChannels::Plane => box_blur_impl::<u8, 1>,
         FastBlurChannels::Channels3 => box_blur_impl::<u8, 3>,
         FastBlurChannels::Channels4 => box_blur_impl::<u8, 4>,
     };
     let dst_stride = dst_image.row_stride();
-    let dst = dst_image.data.borrow_mut();
+    let dst = dst_image.projected();
     _dispatcher(
         image.data.as_ref(),
         image.row_stride(),
@@ -1318,7 +1458,7 @@ pub fn box_blur(
         width,
         height,
         parameters,
-        thread_count,
+        &pool,
     )?;
     Ok(())
 }
@@ -1346,12 +1486,13 @@ pub fn box_blur_u16(
     image.check_layout()?;
     dst_image.check_layout(Some(image))?;
     image.size_matches_mut(dst_image)?;
+    parameters.validate()?;
     if parameters.x_axis_kernel == 1 && parameters.y_axis_kernel == 1 {
         return image.copy_to_mut(dst_image);
     }
     let width = image.width;
     let height = image.height;
-    let thread_count = threading_policy.thread_count(width, height) as u32;
+    let pool = novtb::ThreadPool::new(threading_policy.thread_count(width, height));
     let dispatcher = match image.channels {
         FastBlurChannels::Plane => box_blur_impl::<u16, 1>,
         FastBlurChannels::Channels3 => box_blur_impl::<u16, 3>,
@@ -1367,7 +1508,7 @@ pub fn box_blur_u16(
         width,
         height,
         parameters,
-        thread_count,
+        &pool,
     )?;
     Ok(())
 }
@@ -1401,7 +1542,7 @@ pub fn box_blur_f32(
     }
     let width = image.width;
     let height = image.height;
-    let thread_count = threading_policy.thread_count(width, height) as u32;
+    let pool = novtb::ThreadPool::new(threading_policy.thread_count(width, height));
     let dispatcher = match image.channels {
         FastBlurChannels::Plane => box_blur_impl::<f32, 1>,
         FastBlurChannels::Channels3 => box_blur_impl::<f32, 3>,
@@ -1417,12 +1558,13 @@ pub fn box_blur_f32(
         width,
         height,
         parameters,
-        thread_count,
+        &pool,
     )
 }
 
 #[inline]
 fn create_box_gauss(sigma: f32, n: usize) -> Vec<u32> {
+    let sigma = sigma.min(MAX_CLT_SIGMA);
     let n_float = n as f32;
 
     // Ideal averaging filter width
@@ -1495,7 +1637,7 @@ where
     f32: ToStorage<T>,
 {
     parameters.validate()?;
-    let thread_count = threading_policy.thread_count(width, height) as u32;
+    let pool = novtb::ThreadPool::new(threading_policy.thread_count(width, height));
     let mut transient: Vec<T> =
         vec![T::from_u32(0).unwrap_or_default(); width as usize * height as usize * CN];
     let boxes_horizontal = create_box_gauss(parameters.x_sigma, 2);
@@ -1511,7 +1653,7 @@ where
             x_axis_kernel: boxes_horizontal[0] * 2 + 1,
             y_axis_kernel: boxes_vertical[0] * 2 + 1,
         },
-        thread_count,
+        &pool,
     )?;
     box_blur_impl::<T, CN>(
         &transient,
@@ -1524,7 +1666,7 @@ where
             x_axis_kernel: boxes_horizontal[1] * 2 + 1,
             y_axis_kernel: boxes_vertical[1] * 2 + 1,
         },
-        thread_count,
+        &pool,
     )
 }
 
@@ -1707,7 +1849,7 @@ where
     f32: ToStorage<T>,
 {
     parameters.validate()?;
-    let thread_count = threading_policy.thread_count(width, height) as u32;
+    let pool = novtb::ThreadPool::new(threading_policy.thread_count(width, height));
     let working_stride = width as usize * CN;
     let mut transient: Vec<T> = vec![T::default(); working_stride * height as usize];
     let boxes_horizontal = create_box_gauss(parameters.x_sigma, 3);
@@ -1723,7 +1865,7 @@ where
             x_axis_kernel: boxes_horizontal[0] * 2 + 1,
             y_axis_kernel: boxes_vertical[0] * 2 + 1,
         },
-        thread_count,
+        &pool,
     )?;
     box_blur_impl::<T, CN>(
         dst,
@@ -1736,7 +1878,7 @@ where
             x_axis_kernel: boxes_horizontal[1] * 2 + 1,
             y_axis_kernel: boxes_vertical[1] * 2 + 1,
         },
-        thread_count,
+        &pool,
     )?;
     box_blur_impl::<T, CN>(
         &transient,
@@ -1749,7 +1891,7 @@ where
             x_axis_kernel: boxes_horizontal[2] * 2 + 1,
             y_axis_kernel: boxes_vertical[2] * 2 + 1,
         },
-        thread_count,
+        &pool,
     )
 }
 

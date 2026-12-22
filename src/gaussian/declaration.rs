@@ -68,6 +68,33 @@ fn round_to_nearest_odd(x: f64) -> i64 {
         }
     }
 }
+/// `kernel` without the taps at its two ends that are below `least`, the same
+/// number at each end, so that the center stays in the middle. A kernel far
+/// wider than its sigma asks for ends with such taps; every one of them is
+/// multiplied all the same, so leaving them out saves their share of the time.
+fn live_taps<T: Copy + PartialOrd>(kernel: &[T], least: T) -> &[T] {
+    let dead = kernel
+        .iter()
+        .zip(kernel.iter().rev())
+        .take(kernel.len().saturating_sub(1) / 2)
+        .take_while(|&(&head, &tail)| head < least && tail < least)
+        .count();
+    &kernel[dead..kernel.len() - dead]
+}
+
+/// The taps of an `f32` kernel that are neither zero nor subnormal. Against a
+/// sum that holds a normal tap, the others are below what `f32` can tell apart.
+fn live_taps_f32(kernel: &[f32]) -> &[f32] {
+    live_taps(kernel, f32::MIN_POSITIVE)
+}
+
+/// The taps of an `f64` kernel that are at least half of the last bit of the
+/// largest one: what the smaller ones add is rounded away in the `f64` sum.
+fn live_taps_f64(kernel: &[f64]) -> &[f64] {
+    let largest = kernel.iter().copied().fold(0., f64::max);
+    live_taps(kernel, largest * (f64::EPSILON * 0.5))
+}
+
 impl GaussianBlurParams {
     /// Kernel expected to be odd.
     /// Sigma must be > 0.
@@ -393,8 +420,8 @@ pub fn gaussian_blur_f32(
             _dispatcher(
                 src,
                 dst,
-                &x_kernel,
-                &y_kernel,
+                live_taps_f32(&x_kernel),
+                live_taps_f32(&y_kernel),
                 edge_modes,
                 Scalar::default(),
                 threading_policy,
@@ -410,8 +437,8 @@ pub fn gaussian_blur_f32(
             _dispatcher(
                 src,
                 dst,
-                &x_kernel,
-                &y_kernel,
+                live_taps_f64(&x_kernel),
+                live_taps_f64(&y_kernel),
                 edge_modes,
                 Scalar::default(),
                 threading_policy,
@@ -844,5 +871,121 @@ mod tests {
         )
         .unwrap();
         compare_f32_stat!(dst);
+    }
+    #[test]
+    fn live_taps_keep_the_center_in_the_middle() {
+        assert_eq!(live_taps(&[0., 0., 1., 2., 1., 0., 0.], 0.5), [1., 2., 1.]);
+        // one end has a dead tap more than the other: both give up the same number
+        assert_eq!(live_taps(&[0., 0., 2., 1., 0.], 0.5), [0., 2., 1.]);
+        assert_eq!(live_taps(&[1., 2., 1.], 0.5), [1., 2., 1.]);
+        // nothing is live: the center stays
+        assert_eq!(live_taps(&[0., 0., 0., 0., 0.], 0.5), [0.]);
+        assert_eq!(live_taps(&[3.], 5.), [3.]);
+        assert_eq!(live_taps::<f32>(&[], 5.), []);
+        assert_eq!(live_taps(&[f32::NAN, 1., f32::NAN], f32::NAN).len(), 3);
+    }
+
+    #[test]
+    fn live_taps_of_a_wide_kernel() {
+        // 13.2 sigma on each side is where f32 runs out of normal numbers
+        let kernel = gaussian_kernel_1d(151, 3.);
+        let live = live_taps_f32(&kernel);
+        // `exp` may differ in the last bit from one platform to another
+        assert!((77..=81).contains(&live.len()), "{}", live.len());
+        let dead = (kernel.len() - live.len()) / 2;
+        assert_eq!(live, &kernel[dead..kernel.len() - dead]);
+        assert!(kernel[..dead].iter().all(|&tap| tap < f32::MIN_POSITIVE));
+        assert!(live[0] >= f32::MIN_POSITIVE);
+
+        let kernel = gaussian_kernel_1d_f64(151, 3.);
+        let live = live_taps_f64(&kernel).len();
+        assert!((49..=53).contains(&live), "{live}");
+
+        // the kernel a sigma asks for by default has no such taps
+        let kernel = gaussian_kernel_1d(151, sigma_size(151.));
+        assert_eq!(live_taps_f32(&kernel).len(), 151);
+        let kernel = gaussian_kernel_1d_f64(151, sigma_size_d(151.));
+        assert_eq!(live_taps_f64(&kernel).len(), 151);
+    }
+
+    /// A kernel far wider than its sigma gives what the whole kernel gives.
+    #[test]
+    fn test_gauss_f32_trimmed_kernel_matches_the_whole_one() {
+        let (width, height) = (61usize, 37usize);
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let src: Vec<f32> = (0..width * height * 3)
+            .map(|_| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (seed >> 40) as f32 / (1u64 << 24) as f32
+            })
+            .collect();
+        let image = BlurImage::borrow(
+            &src,
+            width as u32,
+            height as u32,
+            FastBlurChannels::Channels3,
+        );
+        let edges = EdgeMode2D::new(EdgeMode::Clamp);
+        for (kernel_size, sigma) in [(151u32, 3.0f64), (31, 0.5), (301, 5.)] {
+            let params = GaussianBlurParams::new(kernel_size, sigma);
+            for mode in [
+                IeeeBinaryConvolutionMode::Normal,
+                IeeeBinaryConvolutionMode::Zealous,
+            ] {
+                let mut trimmed =
+                    BlurImageMut::alloc(width as u32, height as u32, FastBlurChannels::Channels3);
+                gaussian_blur_f32(
+                    &image,
+                    &mut trimmed,
+                    params,
+                    edges,
+                    ThreadingPolicy::Single,
+                    mode,
+                )
+                .unwrap();
+                let mut whole =
+                    BlurImageMut::alloc(width as u32, height as u32, FastBlurChannels::Channels3);
+                match mode {
+                    IeeeBinaryConvolutionMode::Normal => {
+                        let kernel = gaussian_kernel_1d(kernel_size, sigma as f32);
+                        assert!(live_taps_f32(&kernel).len() < kernel.len());
+                        filter_1d_exact::<f32, f32, 3>(
+                            &image,
+                            &mut whole,
+                            &kernel,
+                            &kernel,
+                            edges,
+                            Scalar::default(),
+                            ThreadingPolicy::Single,
+                        )
+                        .unwrap();
+                    }
+                    IeeeBinaryConvolutionMode::Zealous => {
+                        let kernel = gaussian_kernel_1d_f64(kernel_size, sigma);
+                        assert!(live_taps_f64(&kernel).len() < kernel.len());
+                        filter_1d_exact::<f32, f64, 3>(
+                            &image,
+                            &mut whole,
+                            &kernel,
+                            &kernel,
+                            edges,
+                            Scalar::default(),
+                            ThreadingPolicy::Single,
+                        )
+                        .unwrap();
+                    }
+                }
+                let (trimmed, whole) = (trimmed.data.borrow(), whole.data.borrow());
+                assert!(
+                    trimmed
+                        .iter()
+                        .zip(whole.iter())
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "kernel {kernel_size}, sigma {sigma}"
+                );
+            }
+        }
     }
 }

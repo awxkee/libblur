@@ -36,10 +36,10 @@ use num_complex::Complex;
 use num_traits::{AsPrimitive, Zero};
 use std::fmt::Debug;
 
-pub(crate) struct FftConvolve<T> {
+pub(crate) struct FftConvolve<'a, T> {
     pub(crate) border_constant: T,
     pub(crate) edge_mode: EdgeMode2D,
-    pub(crate) thread_count: usize,
+    pub(crate) pool: &'a ThreadPool,
     pub(crate) block_rows: usize,
     pub(crate) block_cols: usize,
 }
@@ -50,7 +50,7 @@ struct TileContext<T> {
     scratch: Vec<Complex<T>>,
 }
 
-impl<T: Copy + 'static + Zero + FftNumber> FftConvolve<T>
+impl<T: Copy + 'static + Zero + FftNumber> FftConvolve<'_, T>
 where
     f64: AsPrimitive<T>,
 {
@@ -195,7 +195,7 @@ where
 
         r2c.execute(&ker_arena, &mut ker_spec).unwrap();
 
-        // Only the centred `sig_rows x sig_cols` part of the full linear convolution is kept:
+        // Only the centerd `sig_rows x sig_cols` part of the full linear convolution is kept:
         // destination pixel (y, x) is full-output pixel (y + half_r, x + half_c).
         let num_row_frames = sig_rows.div_ceil(step_rows);
         let num_col_frames = sig_cols.div_ceil(step_cols);
@@ -204,9 +204,8 @@ where
         let dst_stride = dst.row_stride() as usize;
         let unsafe_dst = UnsafeSlice::new(dst.data.borrow_mut());
 
-        let novtb = ThreadPool::new(self.thread_count);
         parallel_range_with_context(
-            &novtb,
+            self.pool,
             total_frames,
             || TileContext {
                 tile: vec![T::zero(); tile_len],

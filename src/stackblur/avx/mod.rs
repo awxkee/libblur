@@ -28,6 +28,8 @@
  */
 mod horizontal;
 mod horizontal_f32;
+mod rows_f32;
+mod rows_u8;
 mod vertical;
 mod vertical_f32;
 

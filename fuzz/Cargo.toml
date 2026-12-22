@@ -161,3 +161,37 @@ path = "bilateral/bilateral.rs"
 test = false
 doc = false
 bench = false
+[[bin]]
+name = "box_paths"
+path = "box_paths/box_paths.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "box_large"
+path = "box_large/box_large.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stack_blur_paths"
+path = "stack_blur_paths/stack_blur_paths.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fast_gaussian_paths"
+path = "fast_gaussian_paths/fast_gaussian_paths.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gauss_f32_wide"
+path = "gauss_f32_wide/gauss_f32_wide.rs"
+test = false
+doc = false
+bench = false

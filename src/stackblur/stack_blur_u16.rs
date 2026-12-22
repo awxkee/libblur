@@ -52,6 +52,22 @@ fn stack_blur_worker_horizontal(
         thread_count: usize,
     ) {
         if LARGE_RADIUS_CUTOFF > radius {
+            #[cfg(any(
+                all(target_arch = "aarch64", feature = "neon"),
+                all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"),
+                all(target_arch = "x86_64", feature = "avx")
+            ))]
+            if crate::stackblur::horizontal_u16::horizontal_u16::<N>(
+                slice,
+                stride,
+                width,
+                height,
+                radius,
+                thread,
+                thread_count,
+            ) {
+                return;
+            }
             let executor = HorizontalStackBlurPass::<u16, i32, f32, N>::default();
             executor.pass(slice, stride, width, height, radius, thread, thread_count);
         } else {
@@ -93,6 +109,22 @@ fn stack_blur_worker_vertical(
         thread_count: usize,
     ) {
         if LARGE_RADIUS_CUTOFF > radius {
+            #[cfg(any(
+                all(target_arch = "aarch64", feature = "neon"),
+                all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"),
+                all(target_arch = "x86_64", feature = "avx")
+            ))]
+            if crate::stackblur::horizontal_u16::vertical_u16::<N>(
+                slice,
+                stride,
+                width,
+                height,
+                radius,
+                thread,
+                thread_count,
+            ) {
+                return;
+            }
             let executor = VerticalStackBlurPass::<u16, i32, f32, N>::default();
             executor.pass(slice, stride, width, height, radius, thread, thread_count);
         } else {
@@ -129,7 +161,7 @@ pub fn stack_blur_u16(
     radius: AnisotropicRadius,
     threading_policy: ThreadingPolicy,
 ) -> Result<(), BlurError> {
-    let radius = radius.max(1);
+    image.check_layout(None)?;
     let stride = image.row_stride();
     let width = image.width;
     let height = image.height;
