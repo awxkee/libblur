@@ -1,7 +1,7 @@
 use criterion::{criterion_group, criterion_main, Criterion};
 use image::{EncodableLayout, GenericImageView, ImageReader};
 use libblur::{AnisotropicRadius, BlurImageMut, FastBlurChannels, ThreadingPolicy};
-use opencv::core::{find_file, AlgorithmHint, Mat, Size, CV_32FC4, CV_8UC3, CV_8UC4};
+use opencv::core::{find_file, AlgorithmHint, Mat, Size};
 use opencv::imgcodecs::{imread, IMREAD_COLOR};
 
 pub fn criterion_benchmark(c: &mut Criterion) {
@@ -57,8 +57,8 @@ pub fn criterion_benchmark(c: &mut Criterion) {
     opencv::imgproc::cvt_color(
         &src0,
         &mut src,
-        CV_8UC3,
-        CV_8UC4,
+        opencv::imgproc::COLOR_BGR2BGRA,
+        0,
         AlgorithmHint::ALGO_HINT_DEFAULT,
     )
     .unwrap();
@@ -90,12 +90,21 @@ pub fn criterion_benchmark(c: &mut Criterion) {
 
     c.bench_function("OpenCV: RGBA F32 stack blur", |b| {
         let mut src = Mat::default();
+        let mut bgra = Mat::default();
         opencv::imgproc::cvt_color(
             &src0,
-            &mut src,
-            CV_8UC3,
-            CV_32FC4,
+            &mut bgra,
+            opencv::imgproc::COLOR_BGR2BGRA,
+            0,
             AlgorithmHint::ALGO_HINT_DEFAULT,
+        )
+        .unwrap();
+        opencv::prelude::MatTraitConst::convert_to(
+            &bgra,
+            &mut src,
+            opencv::core::CV_32F,
+            1. / 255.,
+            0.,
         )
         .unwrap();
 
@@ -155,14 +164,8 @@ pub fn criterion_benchmark(c: &mut Criterion) {
     .unwrap();
 
     let mut src_rgb0 = Mat::default();
-    opencv::imgproc::cvt_color(
-        &src_rgb,
-        &mut src_rgb0,
-        CV_8UC3,
-        CV_8UC4,
-        AlgorithmHint::ALGO_HINT_DEFAULT,
-    )
-    .unwrap();
+    // three channels, as libblur's RGB runs
+    opencv::prelude::MatTraitConst::copy_to(&src_rgb, &mut src_rgb0).unwrap();
 
     c.bench_function("OpenCV: RGB stack blur", |b| {
         b.iter(|| {

@@ -5,10 +5,7 @@ use libblur::{
     EdgeMode, EdgeMode2D, FastBlurChannels, GaussianBlurParams, IeeeBinaryConvolutionMode, Scalar,
     ThreadingPolicy,
 };
-use opencv::core::{
-    find_file, split, AlgorithmHint, Mat, Size, Vector, BORDER_DEFAULT, CV_16UC4, CV_32FC3,
-    CV_8UC3, CV_8UC4,
-};
+use opencv::core::{find_file, split, AlgorithmHint, Mat, Size, Vector, BORDER_DEFAULT};
 use opencv::imgcodecs::{imread, IMREAD_COLOR};
 
 pub(crate) fn split_channels_3<T: Copy>(
@@ -79,8 +76,8 @@ pub fn criterion_benchmark(c: &mut Criterion) {
     opencv::imgproc::cvt_color(
         &src0,
         &mut src,
-        CV_8UC3,
-        CV_8UC4,
+        opencv::imgproc::COLOR_BGR2BGRA,
+        0,
         AlgorithmHint::ALGO_HINT_DEFAULT,
     )
     .unwrap();
@@ -219,8 +216,8 @@ pub fn criterion_benchmark(c: &mut Criterion) {
     opencv::imgproc::cvt_color(
         &src0,
         &mut src,
-        CV_8UC3,
-        CV_8UC4,
+        opencv::imgproc::COLOR_BGR2BGRA,
+        0,
         AlgorithmHint::ALGO_HINT_DEFAULT,
     )
     .unwrap();
@@ -281,12 +278,21 @@ pub fn criterion_benchmark(c: &mut Criterion) {
 
     c.bench_function("OpenCV RGBA16 gauss blur: rad 51", |b| {
         let mut cvt_dst = Mat::default();
+        let mut bgra = Mat::default();
         opencv::imgproc::cvt_color(
             &src0,
-            &mut cvt_dst,
-            CV_8UC3,
-            CV_16UC4,
+            &mut bgra,
+            opencv::imgproc::COLOR_BGR2BGRA,
+            0,
             AlgorithmHint::ALGO_HINT_DEFAULT,
+        )
+        .unwrap();
+        opencv::prelude::MatTraitConst::convert_to(
+            &bgra,
+            &mut cvt_dst,
+            opencv::core::CV_16U,
+            257.,
+            0.,
         )
         .unwrap();
         b.iter(|| {
@@ -306,12 +312,12 @@ pub fn criterion_benchmark(c: &mut Criterion) {
 
     c.bench_function("OpenCV RGB f32 Gaussian: rad 51", |b| {
         let mut cvt_dst = Mat::default();
-        opencv::imgproc::cvt_color(
+        opencv::prelude::MatTraitConst::convert_to(
             &src0,
             &mut cvt_dst,
-            CV_8UC3,
-            CV_32FC3,
-            AlgorithmHint::ALGO_HINT_DEFAULT,
+            opencv::core::CV_32F,
+            1. / 255.,
+            0.,
         )
         .unwrap();
         b.iter(|| {
