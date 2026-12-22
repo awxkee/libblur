@@ -26,7 +26,7 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
-use crate::sse::{load_u8_s32_fast, store_u8_s32};
+use crate::sse::{load_u8_s32_fast, load_u8_s32_fast_wide, store_u8_s32, store_u8_s32_wide};
 use crate::stackblur::stack_blur_pass::StackBlurWorkingPass;
 use crate::unsafe_slice::UnsafeSlice;
 use crate::util::ScratchBuffer;
@@ -85,8 +85,24 @@ fn sse_horiz_pass_impl<const CN: usize>(
             let mut src_ptr0 = stride as usize * yy;
             let mut src_ptr1 = stride as usize * (yy + 1);
 
-            let src_pixel0 = load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr0));
-            let src_pixel1 = load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr1));
+            // The last pixel of each row, read once and before anything is written.
+            // Every other pixel has a neighbour after it in its row, so a 3 channel
+            // pixel is read and written as 4 bytes there: the 4th one read is ignored,
+            // and the 4th one written is the next pixel's first, which was already
+            // read and is written next.
+            let edge = CN * wm as usize;
+            let edge_pixels = (
+                load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr0 + edge)),
+                load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr1 + edge)),
+            );
+            let (src_pixel0, src_pixel1) = if wm > 0 {
+                (
+                    load_u8_s32_fast_wide::<CN>(pixels.get_ptr(src_ptr0)),
+                    load_u8_s32_fast_wide::<CN>(pixels.get_ptr(src_ptr1)),
+                )
+            } else {
+                edge_pixels
+            };
 
             for i in 0..=radius {
                 let stack_value = stacks.as_mut_ptr().add(i as usize * 4 * 2);
@@ -107,8 +123,14 @@ fn sse_horiz_pass_impl<const CN: usize>(
                     src_ptr1 += CN;
                 }
                 let stack_ptr = stacks.as_mut_ptr().add((i + radius) as usize * 4 * 2);
-                let src_pixel0 = load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr0).cast());
-                let src_pixel1 = load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr1).cast());
+                let (src_pixel0, src_pixel1) = if i < wm {
+                    (
+                        load_u8_s32_fast_wide::<CN>(pixels.get_ptr(src_ptr0)),
+                        load_u8_s32_fast_wide::<CN>(pixels.get_ptr(src_ptr1)),
+                    )
+                } else {
+                    edge_pixels
+                };
 
                 _mm_storeu_si128(stack_ptr as *mut __m128i, src_pixel0);
                 _mm_storeu_si128(stack_ptr.add(4) as *mut __m128i, src_pixel1);
@@ -134,67 +156,86 @@ fn sse_horiz_pass_impl<const CN: usize>(
             let mut dst_ptr0 = yy * stride as usize;
             let mut dst_ptr1 = (yy + 1) * stride as usize;
 
-            for _ in 0..width {
-                let o0 = _mm_cvtepi32_ps(sums0);
-                let o1 = _mm_cvtepi32_ps(sums1);
+            // Writes the current output pixel of each row with `$store`.
+            macro_rules! write_pixel {
+                ($store:ident) => {{
+                    let o0 = _mm_cvtepi32_ps(sums0);
+                    let o1 = _mm_cvtepi32_ps(sums1);
 
-                let r0 = _mm_mul_ps(o0, v_mul_value);
-                let r1 = _mm_mul_ps(o1, v_mul_value);
+                    let r0 = _mm_mul_ps(o0, v_mul_value);
+                    let r1 = _mm_mul_ps(o1, v_mul_value);
 
-                store_u8_s32::<CN>(pixels.get_ptr(dst_ptr0), _mm_cvtps_epi32(r0));
-                store_u8_s32::<CN>(pixels.get_ptr(dst_ptr1), _mm_cvtps_epi32(r1));
-
-                dst_ptr0 += CN;
-                dst_ptr1 += CN;
-
-                sums0 = _mm_sub_epi32(sums0, sum_out0);
-                sums1 = _mm_sub_epi32(sums1, sum_out1);
-
-                stack_start = sp + div - radius;
-                if stack_start >= div {
-                    stack_start -= div;
-                }
-                let stack = stacks.as_mut_ptr().add(stack_start as usize * 4 * 2);
-
-                let stack_val0 = _mm_loadu_si128(stack as *const __m128i);
-                let stack_val1 = _mm_loadu_si128(stack.add(4) as *const __m128i);
-
-                sum_out0 = _mm_sub_epi32(sum_out0, stack_val0);
-                sum_out1 = _mm_sub_epi32(sum_out1, stack_val1);
-
-                if xp < wm {
-                    src_ptr0 += CN;
-                    src_ptr1 += CN;
-                    xp += 1;
-                }
-
-                let src_pixel0 = load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr0));
-                let src_pixel1 = load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr1));
-
-                _mm_storeu_si128(stack as *mut __m128i, src_pixel0);
-                _mm_storeu_si128(stack.add(4) as *mut __m128i, src_pixel1);
-
-                sum_in0 = _mm_add_epi32(sum_in0, src_pixel0);
-                sum_in1 = _mm_add_epi32(sum_in1, src_pixel1);
-
-                sums0 = _mm_add_epi32(sums0, sum_in0);
-                sums1 = _mm_add_epi32(sums1, sum_in1);
-
-                sp += 1;
-                if sp >= div {
-                    sp = 0;
-                }
-                let stack = stacks.as_mut_ptr().add(sp as usize * 4 * 2);
-                let stack_val0 = _mm_loadu_si128(stack as *const __m128i);
-                let stack_val1 = _mm_loadu_si128(stack.add(4) as *const __m128i);
-
-                sum_out0 = _mm_add_epi32(sum_out0, stack_val0);
-                sum_out1 = _mm_add_epi32(sum_out1, stack_val1);
-
-                sum_in0 = _mm_sub_epi32(sum_in0, stack_val0);
-                sum_in1 = _mm_sub_epi32(sum_in1, stack_val1);
+                    $store::<CN>(pixels.get_ptr(dst_ptr0), _mm_cvtps_epi32(r0));
+                    $store::<CN>(pixels.get_ptr(dst_ptr1), _mm_cvtps_epi32(r1));
+                }};
             }
 
+            // One output pixel of each row: write it, then move the window on with
+            // `$entering` as the pixels coming in.
+            macro_rules! step {
+                ($entering:expr) => {{
+                    write_pixel!(store_u8_s32_wide);
+                    dst_ptr0 += CN;
+                    dst_ptr1 += CN;
+
+                    sums0 = _mm_sub_epi32(sums0, sum_out0);
+                    sums1 = _mm_sub_epi32(sums1, sum_out1);
+
+                    stack_start = sp + div - radius;
+                    if stack_start >= div {
+                        stack_start -= div;
+                    }
+                    let stack = stacks.as_mut_ptr().add(stack_start as usize * 4 * 2);
+
+                    let stack_val0 = _mm_loadu_si128(stack as *const __m128i);
+                    let stack_val1 = _mm_loadu_si128(stack.add(4) as *const __m128i);
+
+                    sum_out0 = _mm_sub_epi32(sum_out0, stack_val0);
+                    sum_out1 = _mm_sub_epi32(sum_out1, stack_val1);
+
+                    let (src_pixel0, src_pixel1) = $entering;
+
+                    _mm_storeu_si128(stack as *mut __m128i, src_pixel0);
+                    _mm_storeu_si128(stack.add(4) as *mut __m128i, src_pixel1);
+
+                    sum_in0 = _mm_add_epi32(sum_in0, src_pixel0);
+                    sum_in1 = _mm_add_epi32(sum_in1, src_pixel1);
+
+                    sums0 = _mm_add_epi32(sums0, sum_in0);
+                    sums1 = _mm_add_epi32(sums1, sum_in1);
+
+                    sp += 1;
+                    if sp >= div {
+                        sp = 0;
+                    }
+                    let stack = stacks.as_mut_ptr().add(sp as usize * 4 * 2);
+                    let stack_val0 = _mm_loadu_si128(stack as *const __m128i);
+                    let stack_val1 = _mm_loadu_si128(stack.add(4) as *const __m128i);
+
+                    sum_out0 = _mm_add_epi32(sum_out0, stack_val0);
+                    sum_out1 = _mm_add_epi32(sum_out1, stack_val1);
+
+                    sum_in0 = _mm_sub_epi32(sum_in0, stack_val0);
+                    sum_in1 = _mm_sub_epi32(sum_in1, stack_val1);
+                }};
+            }
+
+            // while the pixel coming in is not the last one of its row
+            let fresh = wm.saturating_sub(radius + 1);
+            for _ in 0..fresh {
+                src_ptr0 += CN;
+                src_ptr1 += CN;
+                step!((
+                    load_u8_s32_fast_wide::<CN>(pixels.get_ptr(src_ptr0)),
+                    load_u8_s32_fast_wide::<CN>(pixels.get_ptr(src_ptr1)),
+                ));
+            }
+            // the window has reached the row's end: the last pixel keeps coming in
+            for _ in fresh..wm {
+                step!(edge_pixels);
+            }
+            // the last pixel is written at its own width, and nothing follows it
+            write_pixel!(store_u8_s32);
             yy += 2;
         }
 

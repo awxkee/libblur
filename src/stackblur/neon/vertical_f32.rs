@@ -28,6 +28,8 @@
  */
 use crate::neon::{load_f32_fast, store_f32};
 use crate::stackblur::neon::horizontal_f32::NeonVectorF32x4;
+use crate::stackblur::neon::rows_float::NeonRowsFloat;
+use crate::stackblur::rows::blur_rows;
 use crate::stackblur::stack_blur_pass::StackBlurWorkingPass;
 use crate::unsafe_slice::UnsafeSlice;
 use crate::util::ScratchBuffer;
@@ -71,6 +73,16 @@ impl<const CN: usize> VerticalNeonStackBlurPassFloat32<CN> {
 
             let min_x = thread * width as usize / total_threads;
             let max_x = (thread + 1) * width as usize / total_threads;
+
+            // Whole vectors go row by row; the column loop below takes the pixels left.
+            let min_x = blur_rows::<f32, NeonRowsFloat<f32, CN>>(
+                pixels,
+                stride as usize,
+                height,
+                radius,
+                min_x * CN,
+                max_x * CN,
+            ) / CN;
 
             for x in min_x..max_x {
                 let mut sums = vdupq_n_f32(0.);

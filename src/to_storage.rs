@@ -37,11 +37,50 @@ where
     fn to_(self) -> T;
 }
 
+/// The largest value below one half.
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    not(target_feature = "sse4.1")
+))]
+trait BelowHalf {
+    const BELOW_HALF: Self;
+}
+
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    not(target_feature = "sse4.1")
+))]
+impl BelowHalf for f32 {
+    const BELOW_HALF: f32 = 0.5 - f32::EPSILON / 4.;
+}
+
+#[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    not(target_feature = "sse4.1")
+))]
+impl BelowHalf for f64 {
+    const BELOW_HALF: f64 = 0.5 - f64::EPSILON / 4.;
+}
+
 macro_rules! impl_to_integral_storage {
     ($from:ty, $to:ty) => {
         impl ToStorage<$to> for $from {
+            #[cfg(not(all(
+                any(target_arch = "x86", target_arch = "x86_64"),
+                not(target_feature = "sse4.1")
+            )))]
             fn to_(self) -> $to {
                 self.round().max(0 as $from).min(<$to>::MAX as $from) as $to
+            }
+
+            #[cfg(all(
+                any(target_arch = "x86", target_arch = "x86_64"),
+                not(target_feature = "sse4.1")
+            ))]
+            fn to_(self) -> $to {
+                (self + <$from as BelowHalf>::BELOW_HALF.copysign(self))
+                    .max(0 as $from)
+                    .min(<$to>::MAX as $from) as $to
             }
         }
     };

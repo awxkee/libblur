@@ -62,10 +62,13 @@ impl<'a, T> UnsafeSlice<'a, T> {
         unsafe { &mut *ptr }
     }
 
+    /// A pointer to element `i` that is good for the rest of the slice too:
+    /// it comes from the slice, not from a reference to that one element, so
+    /// a caller may walk a whole row from it.
     #[allow(dead_code)]
     #[inline(always)]
     pub(crate) fn get_ptr(&self, i: usize) -> *mut T {
-        unsafe { self.slice.get_unchecked(i) }.get()
+        unsafe { UnsafeCell::raw_get(self.slice.as_ptr().add(i)) }
     }
 
     #[allow(dead_code)]

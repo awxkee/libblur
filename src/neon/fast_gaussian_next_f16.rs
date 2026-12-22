@@ -33,95 +33,7 @@ use crate::EdgeMode;
 use crate::edge_mode::clamp_edge;
 use crate::neon::{load_f32_f16, store_f32_f16};
 use crate::unsafe_slice::UnsafeSlice;
-
-pub(crate) fn fgn_vertical_pass_neon_f16<const CN: usize>(
-    bytes: &UnsafeSlice<f16>,
-    stride: u32,
-    width: u32,
-    height: u32,
-    radius: u32,
-    start: u32,
-    end: u32,
-    edge_mode: EdgeMode,
-) {
-    unsafe {
-        let mut buffer: [[f32; 4]; 1024] = [[0f32; 4]; 1024];
-
-        let height_wide = height as i64;
-
-        let radius_64 = radius as i64;
-        let weight = 1.0f32 / ((radius as f32) * (radius as f32) * (radius as f32));
-        let f_weight = vdupq_n_f32(weight);
-        for x in start..std::cmp::min(width, end) {
-            let mut diffs: float32x4_t = vdupq_n_f32(0f32);
-            let mut ders: float32x4_t = vdupq_n_f32(0f32);
-            let mut summs: float32x4_t = vdupq_n_f32(0f32);
-
-            let start_y = 0 - 3 * radius as i64;
-            for y in start_y..height_wide {
-                let current_y = (y * (stride as i64)) as usize;
-
-                if y >= 0 {
-                    let current_px = std::cmp::max(x, 0) as usize * CN;
-
-                    let prepared_px = vmulq_f32(summs, f_weight);
-                    store_f32_f16::<CN>(bytes.get_ptr(current_y + current_px), prepared_px);
-
-                    let d_arr_index_1 = ((y + radius_64) & 1023) as usize;
-                    let d_arr_index_2 = ((y - radius_64) & 1023) as usize;
-                    let d_arr_index = (y & 1023) as usize;
-
-                    let buf_ptr = buffer.get_unchecked(d_arr_index).as_ptr();
-                    let stored = vld1q_f32(buf_ptr);
-
-                    let buf_ptr_1 = buffer.get_unchecked(d_arr_index_1).as_ptr();
-                    let stored_1 = vld1q_f32(buf_ptr_1);
-
-                    let buf_ptr_2 = buffer.get_unchecked(d_arr_index_2).as_ptr();
-                    let stored_2 = vld1q_f32(buf_ptr_2);
-
-                    let new_diff =
-                        vsubq_f32(vmulq_n_f32(vsubq_f32(stored, stored_1), 3f32), stored_2);
-                    diffs = vaddq_f32(diffs, new_diff);
-                } else if y + radius_64 >= 0 {
-                    let arr_index = (y & 1023) as usize;
-                    let arr_index_1 = ((y + radius_64) & 1023) as usize;
-
-                    let buf_ptr = buffer.get_unchecked(arr_index).as_ptr();
-                    let stored = vld1q_f32(buf_ptr);
-
-                    let buf_ptr_1 = buffer.get_unchecked(arr_index_1).as_ptr();
-                    let stored_1 = vld1q_f32(buf_ptr_1);
-
-                    let new_diff = vmulq_n_f32(vsubq_f32(stored, stored_1), 3f32);
-
-                    diffs = vaddq_f32(diffs, new_diff);
-                } else if y + 2 * radius_64 >= 0 {
-                    let arr_index = ((y + radius_64) & 1023) as usize;
-                    let buf_ptr = buffer.get_unchecked(arr_index).as_ptr();
-                    let stored = vld1q_f32(buf_ptr);
-                    diffs = vsubq_f32(diffs, vmulq_n_f32(stored, 3f32));
-                }
-
-                let next_row_y = clamp_edge!(edge_mode, y + ((3 * radius_64) >> 1), 0, height_wide)
-                    * (stride as usize);
-                let next_row_x = x as usize * CN;
-
-                let s_ptr = bytes.get_ptr(next_row_y + next_row_x);
-
-                let pixel_color = load_f32_f16::<CN>(s_ptr);
-
-                let arr_index = ((y + 2 * radius_64) & 1023) as usize;
-                let buf_ptr = buffer.get_unchecked_mut(arr_index).as_mut_ptr();
-
-                diffs = vaddq_f32(diffs, pixel_color);
-                ders = vaddq_f32(ders, diffs);
-                summs = vaddq_f32(summs, ders);
-                vst1q_f32(buf_ptr, pixel_color);
-            }
-        }
-    }
-}
+use crate::util::{ScratchBuffer, fast_gaussian_ring};
 
 pub(crate) fn fgn_horizontal_pass_neon_f16<const CN: usize>(
     bytes: &UnsafeSlice<f16>,
@@ -134,7 +46,9 @@ pub(crate) fn fgn_horizontal_pass_neon_f16<const CN: usize>(
     edge_mode: EdgeMode,
 ) {
     unsafe {
-        let mut buffer: [[f32; 4]; 1024] = [[0f32; 4]; 1024];
+        let (ring, mask) = fast_gaussian_ring(radius, 3);
+        let mut buffer = ScratchBuffer::<[f32; 4], 1024>::new(ring);
+        let buffer = buffer.as_mut_slice();
 
         let width_wide = width as i64;
 
@@ -157,9 +71,9 @@ pub(crate) fn fgn_horizontal_pass_neon_f16<const CN: usize>(
 
                     store_f32_f16::<CN>(bytes.get_ptr(current_y + current_px), prepared_px);
 
-                    let d_arr_index_1 = ((x + radius_64) & 1023) as usize;
-                    let d_arr_index_2 = ((x - radius_64) & 1023) as usize;
-                    let d_arr_index = (x & 1023) as usize;
+                    let d_arr_index_1 = ((x + radius_64) & mask) as usize;
+                    let d_arr_index_2 = ((x - radius_64) & mask) as usize;
+                    let d_arr_index = (x & mask) as usize;
 
                     let buf_ptr = buffer.get_unchecked(d_arr_index).as_ptr();
                     let stored = vld1q_f32(buf_ptr);
@@ -174,8 +88,8 @@ pub(crate) fn fgn_horizontal_pass_neon_f16<const CN: usize>(
                         vsubq_f32(vmulq_n_f32(vsubq_f32(stored, stored_1), 3f32), stored_2);
                     diffs = vaddq_f32(diffs, new_diff);
                 } else if x + radius_64 >= 0 {
-                    let arr_index = (x & 1023) as usize;
-                    let arr_index_1 = ((x + radius_64) & 1023) as usize;
+                    let arr_index = (x & mask) as usize;
+                    let arr_index_1 = ((x + radius_64) & mask) as usize;
 
                     let buf_ptr = buffer.get_unchecked(arr_index).as_ptr();
                     let stored = vld1q_f32(buf_ptr);
@@ -187,7 +101,7 @@ pub(crate) fn fgn_horizontal_pass_neon_f16<const CN: usize>(
 
                     diffs = vaddq_f32(diffs, new_diff);
                 } else if x + 2 * radius_64 >= 0 {
-                    let arr_index = ((x + radius_64) & 1023) as usize;
+                    let arr_index = ((x + radius_64) & mask) as usize;
                     let buf_ptr = buffer.get_unchecked(arr_index).as_ptr();
                     let stored = vld1q_f32(buf_ptr);
                     diffs = vsubq_f32(diffs, vmulq_n_f32(stored, 3f32));
@@ -200,7 +114,7 @@ pub(crate) fn fgn_horizontal_pass_neon_f16<const CN: usize>(
                 let s_ptr = bytes.get_ptr(next_row_y + next_row_px);
                 let pixel_color = load_f32_f16::<CN>(s_ptr);
 
-                let arr_index = ((x + 2 * radius_64) & 1023) as usize;
+                let arr_index = ((x + 2 * radius_64) & mask) as usize;
                 let buf_ptr = buffer.get_unchecked_mut(arr_index).as_mut_ptr();
 
                 diffs = vaddq_f32(diffs, pixel_color);

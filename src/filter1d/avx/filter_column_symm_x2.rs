@@ -310,7 +310,7 @@ impl<const FMA: bool> ExecutionUnit<FMA> {
                 }
 
                 *dst0.get_unchecked_mut(x) = k0.to_();
-                *dst1.get_unchecked_mut(x) = k0.to_();
+                *dst1.get_unchecked_mut(x) = k1.to_();
             }
         }
     }

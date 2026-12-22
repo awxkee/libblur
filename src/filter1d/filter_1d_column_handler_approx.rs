@@ -60,8 +60,8 @@ fn quantize_q07(weights: &[i32]) -> Vec<i32> {
 }
 
 /// Whether the 7-bit kernels can run `weights`: every tap positive, and every
-/// quantized tap, the centre included, fitting in 0..=127. The x86 kernels
-/// multiply by signed bytes, so a centre of 128 (a kernel close to identity)
+/// quantized tap, the center included, fitting in 0..=127. The x86 kernels
+/// multiply by signed bytes, so a center of 128 (a kernel close to identity)
 /// cannot be held and goes to the 16-bit path instead.
 pub(crate) fn q07_eligible(weights: &[i32]) -> bool {
     weights.iter().all(|&x| x > 0)

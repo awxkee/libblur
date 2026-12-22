@@ -114,6 +114,29 @@ pub(crate) fn check_slice_size<T>(
     Ok(())
 }
 
+/// Length of the ring a fast gaussian pass keeps the samples it reads again
+/// in, and the mask that wraps a position into it: `reach` is how many radii
+/// lie between the sample that enters the window and the oldest one still
+/// read, two for the fast gaussian and three for the next one.
+///
+/// A power of two longer than the `reach * radius` samples a pass reads
+/// again, and 1024 wherever that is enough. In a shorter ring a sample is
+/// overwritten before its last read, and the blur is wrong without a fault.
+pub(crate) fn fast_gaussian_ring(radius: u32, reach: u64) -> (usize, i64) {
+    let len = (reach * radius as u64 + 1).next_power_of_two().max(1024);
+    let len = usize::try_from(len).expect("the blur's ring has to fit the address space");
+    (len, len as i64 - 1)
+}
+
+/// `rows` rows of `n` elements kept by a pass, as a length. The product is
+/// checked: where `usize` is 32 bits a wide image and a large radius pass it,
+/// and a state shorter than the pass believes is written out of bounds.
+#[inline]
+pub(crate) fn state_len(n: usize, rows: usize) -> usize {
+    n.checked_mul(rows)
+        .expect("the blur's state has to fit the address space")
+}
+
 pub(crate) enum ScratchBuffer<T, const N: usize> {
     Stack([T; N], usize),
     Heap(Vec<T>),

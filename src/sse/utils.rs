@@ -49,6 +49,22 @@ pub(crate) fn load_f32<const CN: usize>(ptr: *const f32) -> __m128 {
     }
 }
 
+/// [load_f32] for a pixel that has another pixel after it in its row: a 3
+/// channel pixel is read as 4 values, so the 4th lane holds the next pixel's
+/// first one, not zero.
+///
+/// # Safety
+///
+/// For `CN == 3` the pointer must be valid for reading 4 values.
+#[inline(always)]
+pub(crate) unsafe fn load_f32_wide<const CN: usize>(ptr: *const f32) -> __m128 {
+    if CN == 3 {
+        load_f32::<4>(ptr)
+    } else {
+        load_f32::<CN>(ptr)
+    }
+}
+
 #[allow(dead_code)]
 #[inline(always)]
 pub(crate) unsafe fn load_u8_s16_fast<const CN: usize>(ptr: *const u8) -> __m128i {
@@ -89,6 +105,24 @@ pub(crate) unsafe fn load_u16_s32_fast<const CN: usize>(ptr: *const u16) -> __m1
     }
 }
 
+/// [load_u16_s32_fast] for a pixel that has another pixel after it in its row: a 3
+/// channel pixel is read as 4 values, so the 4th lane holds the next pixel's
+/// first one, not zero.
+///
+/// # Safety
+///
+/// For `CN == 3` the pointer must be valid for reading 4 values.
+#[inline(always)]
+pub(crate) unsafe fn load_u16_s32_fast_wide<const CN: usize>(ptr: *const u16) -> __m128i {
+    unsafe {
+        if CN == 3 {
+            load_u16_s32_fast::<4>(ptr)
+        } else {
+            load_u16_s32_fast::<CN>(ptr)
+        }
+    }
+}
+
 #[inline(always)]
 pub(crate) unsafe fn load_u8_s32_fast<const CN: usize>(ptr: *const u8) -> __m128i {
     unsafe {
@@ -105,6 +139,24 @@ pub(crate) unsafe fn load_u8_s32_fast<const CN: usize>(ptr: *const u8) -> __m128
             _mm_shuffle_epi8(v0, sh1)
         } else {
             _mm_setr_epi32(ptr.read_unaligned() as i32, 0, 0, 0)
+        }
+    }
+}
+
+/// [load_u8_s32_fast] for a pixel that has another pixel after it in its row: a 3
+/// channel pixel is read as 4 bytes, so the 4th lane holds the next pixel's
+/// first one, not zero.
+///
+/// # Safety
+///
+/// For `CN == 3` the pointer must be valid for reading 4 bytes.
+#[inline(always)]
+pub(crate) unsafe fn load_u8_s32_fast_wide<const CN: usize>(ptr: *const u8) -> __m128i {
+    unsafe {
+        if CN == 3 {
+            load_u8_s32_fast::<4>(ptr)
+        } else {
+            load_u8_s32_fast::<CN>(ptr)
         }
     }
 }
@@ -162,6 +214,22 @@ pub(crate) fn store_f32<const CN: usize>(dst_ptr: *mut f32, regi: __m128) {
     }
 }
 
+/// [store_f32] for a pixel that has another pixel after it in its row: a 3
+/// channel pixel is written as 4 values, the 4th landing on the next pixel's
+/// first one, which the caller must write after this.
+///
+/// # Safety
+///
+/// For `CN == 3` every pointer must be valid for writing 4 values.
+#[inline(always)]
+pub(crate) unsafe fn store_f32_wide<const CN: usize>(dst_ptr: *mut f32, regi: __m128) {
+    if CN == 3 {
+        store_f32::<4>(dst_ptr, regi)
+    } else {
+        store_f32::<CN>(dst_ptr, regi)
+    }
+}
+
 /// Stores u32 up to x4 as u8 up to x4 based on channels count
 #[inline(always)]
 #[cfg(any(feature = "sse", feature = "avx"))]
@@ -185,6 +253,25 @@ pub(crate) unsafe fn store_u8_s32<const CN: usize>(dst_ptr: *mut u8, regi: __m12
     }
 }
 
+/// [store_u8_s32] for a pixel that has another pixel after it in its row: a 3
+/// channel pixel is written as 4 bytes, the 4th landing on the next pixel's
+/// first one, which the caller must write after this.
+///
+/// # Safety
+///
+/// For `CN == 3` every pointer must be valid for writing 4 bytes.
+#[cfg(any(feature = "sse", feature = "avx"))]
+#[inline(always)]
+pub(crate) unsafe fn store_u8_s32_wide<const CN: usize>(dst_ptr: *mut u8, regi: __m128i) {
+    unsafe {
+        if CN == 3 {
+            store_u8_s32::<4>(dst_ptr, regi)
+        } else {
+            store_u8_s32::<CN>(dst_ptr, regi)
+        }
+    }
+}
+
 /// Stores u32 up to x4 as u8 up to x4 based on channels count
 #[inline(always)]
 pub(crate) unsafe fn store_u8_u32<const CN: usize>(dst_ptr: *mut u8, regi: __m128i) {
@@ -203,6 +290,24 @@ pub(crate) unsafe fn store_u8_u32<const CN: usize>(dst_ptr: *mut u8, regi: __m12
             let pixel_s32 = _mm_extract_epi32::<0>(v8);
             let pixel_bytes = pixel_s32.to_le_bytes();
             dst_ptr.write_unaligned(pixel_bytes[0]);
+        }
+    }
+}
+
+/// [store_u8_u32] for a pixel that has another pixel after it in its row: a 3
+/// channel pixel is written as 4 bytes, the 4th landing on the next pixel's
+/// first one, which the caller must write after this.
+///
+/// # Safety
+///
+/// For `CN == 3` every pointer must be valid for writing 4 bytes.
+#[inline(always)]
+pub(crate) unsafe fn store_u8_u32_wide<const CN: usize>(dst_ptr: *mut u8, regi: __m128i) {
+    unsafe {
+        if CN == 3 {
+            store_u8_u32::<4>(dst_ptr, regi)
+        } else {
+            store_u8_u32::<CN>(dst_ptr, regi)
         }
     }
 }
@@ -244,6 +349,25 @@ pub(crate) unsafe fn store_u16_u32<const CN: usize>(dst_ptr: *mut u16, regi: __m
             _mm_storeu_si32(dst_ptr as *mut _, v0);
         } else {
             _mm_storeu_si16(dst_ptr as *mut _, v0);
+        }
+    }
+}
+
+/// [store_u16_u32] for a pixel that has another pixel after it in its row: a 3
+/// channel pixel is written as 4 values, the 4th landing on the next pixel's
+/// first one, which the caller must write after this.
+///
+/// # Safety
+///
+/// For `CN == 3` every pointer must be valid for writing 4 values.
+#[allow(dead_code)]
+#[inline(always)]
+pub(crate) unsafe fn store_u16_u32_wide<const CN: usize>(dst_ptr: *mut u16, regi: __m128i) {
+    unsafe {
+        if CN == 3 {
+            store_u16_u32::<4>(dst_ptr, regi)
+        } else {
+            store_u16_u32::<CN>(dst_ptr, regi)
         }
     }
 }
@@ -527,6 +651,26 @@ pub(crate) unsafe fn load_u8_rows_x4<const CN: usize>(
     }
 }
 
+/// [load_u8_rows_x4] for a pixel that has another pixel after it in its row: a 3
+/// channel pixel is read as 4 bytes, so the 4th lane holds the next pixel's
+/// first one, not zero.
+///
+/// # Safety
+///
+/// For `CN == 3` the pointer must be valid for reading 4 bytes.
+#[inline(always)]
+pub(crate) unsafe fn load_u8_rows_x4_wide<const CN: usize>(
+    ptr: (*const u8, *const u8, *const u8, *const u8),
+) -> __m128i {
+    unsafe {
+        if CN == 3 {
+            load_u8_rows_x4::<4>(ptr)
+        } else {
+            load_u8_rows_x4::<CN>(ptr)
+        }
+    }
+}
+
 /// Reverse of [load_u8_rows_x4]: writes `CN` bytes of each 4-byte group to its row.
 #[inline(always)]
 pub(crate) unsafe fn store_u8_rows_x4<const CN: usize>(
@@ -538,5 +682,26 @@ pub(crate) unsafe fn store_u8_rows_x4<const CN: usize>(
         write_px_u32::<CN>(dst_ptr.1, _mm_extract_epi32::<1>(v) as u32);
         write_px_u32::<CN>(dst_ptr.2, _mm_extract_epi32::<2>(v) as u32);
         write_px_u32::<CN>(dst_ptr.3, _mm_extract_epi32::<3>(v) as u32);
+    }
+}
+
+/// [store_u8_rows_x4] for a pixel that has another pixel after it in its row: a 3
+/// channel pixel is written as 4 bytes, the 4th landing on the next pixel's
+/// first one, which the caller must write after this.
+///
+/// # Safety
+///
+/// For `CN == 3` every pointer must be valid for writing 4 bytes.
+#[inline(always)]
+pub(crate) unsafe fn store_u8_rows_x4_wide<const CN: usize>(
+    dst_ptr: (*mut u8, *mut u8, *mut u8, *mut u8),
+    v: __m128i,
+) {
+    unsafe {
+        if CN == 3 {
+            store_u8_rows_x4::<4>(dst_ptr, v)
+        } else {
+            store_u8_rows_x4::<CN>(dst_ptr, v)
+        }
     }
 }

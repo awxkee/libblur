@@ -31,6 +31,7 @@ use crate::filter1d::arena_roi::copy_roi;
 use crate::filter1d::filter_element::KernelShape;
 use crate::img_size::ImageSize;
 use crate::primitives::PrimitiveCast;
+use crate::safe_math::SafeMul;
 use crate::util::check_slice_size;
 use crate::{BlurError, BlurImage, EdgeMode, EdgeMode2D, Scalar};
 use num_traits::AsPrimitive;
@@ -522,10 +523,13 @@ where
     }
 }
 
-/// Pads a column image with chosen border strategy
+/// Pads a column image with chosen border strategy.
+///
+/// Rows of `image` and of both pads are `stride` elements apart.
 pub(crate) fn make_arena_columns<T, const CN: usize>(
     image: &[T],
     image_size: ImageSize,
+    stride: usize,
     kernel_size: KernelShape,
     border_mode: EdgeMode,
     scalar_projection: [T; CN],
@@ -540,6 +544,7 @@ where
                 mac_avx2::<T, CN>(
                     image,
                     image_size,
+                    stride,
                     kernel_size,
                     border_mode,
                     scalar_projection,
@@ -554,6 +559,7 @@ where
                 mac_sse_4_1::<T, CN>(
                     image,
                     image_size,
+                    stride,
                     kernel_size,
                     border_mode,
                     scalar_projection,
@@ -564,6 +570,7 @@ where
     make_arena_columns_exec::<T, CN>(
         image,
         image_size,
+        stride,
         kernel_size,
         border_mode,
         scalar_projection,
@@ -575,6 +582,7 @@ where
 unsafe fn mac_avx2<T, const CN: usize>(
     image: &[T],
     image_size: ImageSize,
+    stride: usize,
     kernel_size: KernelShape,
     border_mode: EdgeMode,
     scalar_projection: [T; CN],
@@ -585,6 +593,7 @@ where
     make_arena_columns_exec::<T, CN>(
         image,
         image_size,
+        stride,
         kernel_size,
         border_mode,
         scalar_projection,
@@ -596,6 +605,7 @@ where
 unsafe fn mac_sse_4_1<T, const CN: usize>(
     image: &[T],
     image_size: ImageSize,
+    stride: usize,
     kernel_size: KernelShape,
     border_mode: EdgeMode,
     scalar_projection: [T; CN],
@@ -606,6 +616,7 @@ where
     make_arena_columns_exec::<T, CN>(
         image,
         image_size,
+        stride,
         kernel_size,
         border_mode,
         scalar_projection,
@@ -617,6 +628,7 @@ where
 fn make_arena_columns_exec<T, const CN: usize>(
     image: &[T],
     image_size: ImageSize,
+    stride: usize,
     kernel_size: KernelShape,
     border_mode: EdgeMode,
     scalar_projection: [T; CN],
@@ -624,19 +636,13 @@ fn make_arena_columns_exec<T, const CN: usize>(
 where
     T: Default + Copy + Send + Sync + 'static,
 {
-    check_slice_size(
-        image,
-        image_size.width * CN,
-        image_size.width,
-        image_size.height,
-        CN,
-    )?;
+    check_slice_size(image, stride, image_size.width, image_size.height, CN)?;
     let pad_h = kernel_size.height / 2;
 
-    let mut top_pad = vec![T::default(); pad_h * image_size.width * CN];
-    let mut bottom_pad = vec![T::default(); pad_h * image_size.width * CN];
+    let mut top_pad = vec![T::default(); pad_h.safe_mul(stride)?];
+    let mut bottom_pad = vec![T::default(); pad_h.safe_mul(stride)?];
 
-    let top_pad_stride = image_size.width * CN;
+    let top_pad_stride = stride;
 
     for (ky, dst) in (0..pad_h).zip(top_pad.chunks_exact_mut(top_pad_stride)) {
         for (kx, dst) in (0..image_size.width).zip(dst.as_chunks_mut::<CN>().0.iter_mut()) {

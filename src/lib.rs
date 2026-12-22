@@ -85,6 +85,8 @@ mod fast_gaussian_image;
 #[cfg_attr(docsrs, doc(cfg(feature = "image")))]
 mod fast_gaussian_image_next;
 mod fast_gaussian_next;
+mod fast_gaussian_next_rows;
+mod fast_gaussian_rows;
 mod filter1d;
 mod filter2d;
 mod gamma_curves;
@@ -108,6 +110,7 @@ mod motion_blur;
 #[cfg(all(target_arch = "aarch64", feature = "neon"))]
 mod neon;
 mod primitives;
+mod row_simd;
 mod safe_math;
 mod sobel;
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]

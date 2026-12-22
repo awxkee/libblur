@@ -336,7 +336,14 @@ fn vertical_constant_uses_border_scalar_above_and_below() {
 /// (61 taps), single- and multi-threaded, one and three channels.
 #[test]
 fn vertical_edge_modes_match_reference() {
-    let width = 6usize;
+    // The wide one has rows long enough to be spaced out in the intermediate
+    // buffers, see `spread_row_stride`.
+    for width in [6usize, 150] {
+        vertical_edge_modes_match_reference_at(width);
+    }
+}
+
+fn vertical_edge_modes_match_reference_at(width: usize) {
     // Tall enough that a 63-tap kernel stays within one reflection period.
     let height = 34usize;
     let modes = [
@@ -360,7 +367,8 @@ fn vertical_edge_modes_match_reference() {
                     ThreadingPolicy::Fixed(NonZeroUsize::new(2).unwrap()),
                 ),
             ] {
-                let what = format!("{vertical:?}, {taps} taps, {thread_label}, 1 channel");
+                let what =
+                    format!("{vertical:?}, {taps} taps, {thread_label}, 1 channel, width {width}");
                 check::<1>(
                     width,
                     height,
@@ -371,7 +379,8 @@ fn vertical_edge_modes_match_reference() {
                     threading,
                     &what,
                 );
-                let what = format!("{vertical:?}, {taps} taps, {thread_label}, 3 channels");
+                let what =
+                    format!("{vertical:?}, {taps} taps, {thread_label}, 3 channels, width {width}");
                 check::<3>(
                     width,
                     height,
@@ -572,7 +581,7 @@ fn approx_vertical_zero_3x3() {
 }
 
 /// The reported citra shape: 1x1, one channel, `u16` Gaussian with `Zero`.
-/// Checked against the kernel's centre weight, not against the other path.
+/// Checked against the kernel's center weight, not against the other path.
 #[test]
 fn approx_gaussian_u16_1x1_zero() {
     let params = GaussianBlurParams::new(7, 2.0);
@@ -580,8 +589,8 @@ fn approx_gaussian_u16_1x1_zero() {
     let src = [65535u16];
 
     let kernel = gaussian_kernel_1d(7, 2.0);
-    let centre = kernel[3];
-    let expected = (65535.0f32 * centre * centre).round();
+    let center = kernel[3];
+    let expected = (65535.0f32 * center * center).round();
 
     let image = BlurImage::borrow(&src, 1, 1, FastBlurChannels::Plane);
     let mut exact = [0u16; 1];
@@ -742,7 +751,7 @@ fn vertical_constant_border_row_goes_through_the_row_kernel() {
     let edge_row = [0.15f32, 0.0, 0.0, -0.15];
     let inner_row = [0.2f32, 0.0, 0.0, -0.2];
 
-    // The same three taps, centred in a kernel long enough for the padded
+    // The same three taps, centerd in a kernel long enough for the padded
     // arena implementation.
     let mut long_column = vec![0f32; 63];
     long_column[30..33].copy_from_slice(&[0.25, 0.5, 0.25]);

@@ -27,7 +27,8 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 use crate::neon::{
-    load_u8_rows_x4, load_u8_s32_fast, store_u8_rows_x4, store_u8_s32, store_u8_s32_x4,
+    load_u8_rows_x4, load_u8_rows_x4_wide, load_u8_s32_fast, load_u8_s32_fast_wide,
+    store_u8_rows_x4, store_u8_rows_x4_wide, store_u8_s32, store_u8_s32_x4, store_u8_s32_x4_wide,
 };
 use crate::stackblur::neon::NeonVectorI32x4;
 use crate::stackblur::stack_blur_pass::StackBlurWorkingPass;
@@ -93,12 +94,28 @@ impl<const CN: usize> StackBlurWorkingPass<u8, CN> for HorizontalNeonStackBlurPa
                     let mut src_ptr2 = stride as usize * (yy + 2);
                     let mut src_ptr3 = stride as usize * (yy + 3);
 
-                    let src_pixel = load_u8_rows_x4::<CN>((
-                        pixels.get_ptr(src_ptr0),
-                        pixels.get_ptr(src_ptr1),
-                        pixels.get_ptr(src_ptr2),
-                        pixels.get_ptr(src_ptr3),
+                    // The last pixel of each row, read once and before anything is written.
+                    // Every other pixel has a neighbour after it in the same row, so a
+                    // 3 channel row is read and written 4 bytes at a time there: the
+                    // 4th byte read is ignored, and the 4th byte written is the next
+                    // pixel's first one, which was already read and is written next.
+                    let edge = CN * wm as usize;
+                    let edge_pixel = load_u8_rows_x4::<CN>((
+                        pixels.get_ptr(src_ptr0 + edge),
+                        pixels.get_ptr(src_ptr1 + edge),
+                        pixels.get_ptr(src_ptr2 + edge),
+                        pixels.get_ptr(src_ptr3 + edge),
                     ));
+                    let src_pixel = if wm > 0 {
+                        load_u8_rows_x4_wide::<CN>((
+                            pixels.get_ptr(src_ptr0),
+                            pixels.get_ptr(src_ptr1),
+                            pixels.get_ptr(src_ptr2),
+                            pixels.get_ptr(src_ptr3),
+                        ))
+                    } else {
+                        edge_pixel
+                    };
                     let px_lo = vmovl_u8(vget_low_u8(src_pixel));
                     let px_hi = vmovl_high_u8(src_pixel);
 
@@ -124,12 +141,16 @@ impl<const CN: usize> StackBlurWorkingPass<u8, CN> for HorizontalNeonStackBlurPa
                             src_ptr3 += CN;
                         }
 
-                        let src_pixel = load_u8_rows_x4::<CN>((
-                            pixels.get_ptr(src_ptr0),
-                            pixels.get_ptr(src_ptr1),
-                            pixels.get_ptr(src_ptr2),
-                            pixels.get_ptr(src_ptr3),
-                        ));
+                        let src_pixel = if i < wm {
+                            load_u8_rows_x4_wide::<CN>((
+                                pixels.get_ptr(src_ptr0),
+                                pixels.get_ptr(src_ptr1),
+                                pixels.get_ptr(src_ptr2),
+                                pixels.get_ptr(src_ptr3),
+                            ))
+                        } else {
+                            edge_pixel
+                        };
                         vst1q_u8(stacks_u8.add((i + radius) as usize * 16), src_pixel);
 
                         let px_lo = vmovl_u8(vget_low_u8(src_pixel));
@@ -162,85 +183,104 @@ impl<const CN: usize> StackBlurWorkingPass<u8, CN> for HorizontalNeonStackBlurPa
                     let mut dst_ptr2 = (yy + 2) * stride as usize;
                     let mut dst_ptr3 = (yy + 3) * stride as usize;
 
-                    for _ in 0..width {
-                        let scaled_val0 =
-                            vcvtaq_s32_f32(vmulq_f32(vcvtq_f32_u32(sums0), mul_value));
-                        let scaled_val1 =
-                            vcvtaq_s32_f32(vmulq_f32(vcvtq_f32_u32(sums1), mul_value));
-                        let scaled_val2 =
-                            vcvtaq_s32_f32(vmulq_f32(vcvtq_f32_u32(sums2), mul_value));
-                        let scaled_val3 =
-                            vcvtaq_s32_f32(vmulq_f32(vcvtq_f32_u32(sums3), mul_value));
+                    // Writes the current output pixel of each row with `$store`.
+                    macro_rules! write_pixel {
+                        ($store:ident) => {{
+                            let scaled_val0 =
+                                vcvtaq_s32_f32(vmulq_f32(vcvtq_f32_u32(sums0), mul_value));
+                            let scaled_val1 =
+                                vcvtaq_s32_f32(vmulq_f32(vcvtq_f32_u32(sums1), mul_value));
+                            let scaled_val2 =
+                                vcvtaq_s32_f32(vmulq_f32(vcvtq_f32_u32(sums2), mul_value));
+                            let scaled_val3 =
+                                vcvtaq_s32_f32(vmulq_f32(vcvtq_f32_u32(sums3), mul_value));
 
-                        store_u8_rows_x4::<CN>(
-                            (
+                            let dst = (
                                 pixels.get_ptr(dst_ptr0),
                                 pixels.get_ptr(dst_ptr1),
                                 pixels.get_ptr(dst_ptr2),
                                 pixels.get_ptr(dst_ptr3),
-                            ),
-                            int32x4x4_t(scaled_val0, scaled_val1, scaled_val2, scaled_val3),
-                        );
+                            );
+                            $store::<CN>(
+                                dst,
+                                int32x4x4_t(scaled_val0, scaled_val1, scaled_val2, scaled_val3),
+                            );
+                        }};
+                    }
 
-                        dst_ptr0 += CN;
-                        dst_ptr1 += CN;
-                        dst_ptr2 += CN;
-                        dst_ptr3 += CN;
+                    // One output pixel of each row: write it, then move the window on
+                    // with `$entering` as the pixel coming in.
+                    macro_rules! step {
+                        ($entering:expr) => {{
+                            write_pixel!(store_u8_rows_x4_wide);
 
-                        sums0 = vsubw_u16(sums0, vget_low_u16(sum_out_lo));
-                        sums1 = vsubw_high_u16(sums1, sum_out_lo);
-                        sums2 = vsubw_u16(sums2, vget_low_u16(sum_out_hi));
-                        sums3 = vsubw_high_u16(sums3, sum_out_hi);
+                            dst_ptr0 += CN;
+                            dst_ptr1 += CN;
+                            dst_ptr2 += CN;
+                            dst_ptr3 += CN;
 
-                        stack_start = sp + div - radius;
-                        if stack_start >= div {
-                            stack_start -= div;
-                        }
+                            sums0 = vsubw_u16(sums0, vget_low_u16(sum_out_lo));
+                            sums1 = vsubw_high_u16(sums1, sum_out_lo);
+                            sums2 = vsubw_u16(sums2, vget_low_u16(sum_out_hi));
+                            sums3 = vsubw_high_u16(sums3, sum_out_hi);
 
-                        let stack_ptr = stacks_u8.add(stack_start as usize * 16);
-                        let stack_val = vld1q_u8(stack_ptr);
+                            stack_start = sp + div - radius;
+                            if stack_start >= div {
+                                stack_start -= div;
+                            }
 
-                        sum_out_lo = vsubw_u8(sum_out_lo, vget_low_u8(stack_val));
-                        sum_out_hi = vsubw_high_u8(sum_out_hi, stack_val);
+                            let stack_ptr = stacks_u8.add(stack_start as usize * 16);
+                            let stack_val = vld1q_u8(stack_ptr);
 
-                        if _xp < wm {
-                            src_ptr0 += CN;
-                            src_ptr1 += CN;
-                            src_ptr2 += CN;
-                            src_ptr3 += CN;
+                            sum_out_lo = vsubw_u8(sum_out_lo, vget_low_u8(stack_val));
+                            sum_out_hi = vsubw_high_u8(sum_out_hi, stack_val);
 
-                            _xp += 1;
-                        }
+                            let src_pixel = $entering;
+                            vst1q_u8(stack_ptr, src_pixel);
 
-                        let src_pixel = load_u8_rows_x4::<CN>((
+                            sum_in_lo = vaddw_u8(sum_in_lo, vget_low_u8(src_pixel));
+                            sum_in_hi = vaddw_high_u8(sum_in_hi, src_pixel);
+
+                            sums0 = vaddw_u16(sums0, vget_low_u16(sum_in_lo));
+                            sums1 = vaddw_high_u16(sums1, sum_in_lo);
+                            sums2 = vaddw_u16(sums2, vget_low_u16(sum_in_hi));
+                            sums3 = vaddw_high_u16(sums3, sum_in_hi);
+
+                            sp += 1;
+                            if sp >= div {
+                                sp = 0;
+                            }
+
+                            let stack_val = vld1q_u8(stacks_u8.add(sp as usize * 16));
+
+                            sum_out_lo = vaddw_u8(sum_out_lo, vget_low_u8(stack_val));
+                            sum_out_hi = vaddw_high_u8(sum_out_hi, stack_val);
+
+                            sum_in_lo = vsubw_u8(sum_in_lo, vget_low_u8(stack_val));
+                            sum_in_hi = vsubw_high_u8(sum_in_hi, stack_val);
+                        }};
+                    }
+
+                    // while the pixel coming in is not the last one of its row
+                    let fresh = wm.saturating_sub(radius + 1);
+                    for _ in 0..fresh {
+                        src_ptr0 += CN;
+                        src_ptr1 += CN;
+                        src_ptr2 += CN;
+                        src_ptr3 += CN;
+                        step!(load_u8_rows_x4_wide::<CN>((
                             pixels.get_ptr(src_ptr0),
                             pixels.get_ptr(src_ptr1),
                             pixels.get_ptr(src_ptr2),
                             pixels.get_ptr(src_ptr3),
-                        ));
-                        vst1q_u8(stack_ptr, src_pixel);
-
-                        sum_in_lo = vaddw_u8(sum_in_lo, vget_low_u8(src_pixel));
-                        sum_in_hi = vaddw_high_u8(sum_in_hi, src_pixel);
-
-                        sums0 = vaddw_u16(sums0, vget_low_u16(sum_in_lo));
-                        sums1 = vaddw_high_u16(sums1, sum_in_lo);
-                        sums2 = vaddw_u16(sums2, vget_low_u16(sum_in_hi));
-                        sums3 = vaddw_high_u16(sums3, sum_in_hi);
-
-                        sp += 1;
-                        if sp >= div {
-                            sp = 0;
-                        }
-
-                        let stack_val = vld1q_u8(stacks_u8.add(sp as usize * 16));
-
-                        sum_out_lo = vaddw_u8(sum_out_lo, vget_low_u8(stack_val));
-                        sum_out_hi = vaddw_high_u8(sum_out_hi, stack_val);
-
-                        sum_in_lo = vsubw_u8(sum_in_lo, vget_low_u8(stack_val));
-                        sum_in_hi = vsubw_high_u8(sum_in_hi, stack_val);
+                        )));
                     }
+                    // the window has reached the row's end: the last pixel keeps coming in
+                    for _ in fresh..wm {
+                        step!(edge_pixel);
+                    }
+                    // the last pixel is written at its own width, and nothing follows it
+                    write_pixel!(store_u8_rows_x4);
 
                     yy += 4;
                 }
@@ -267,10 +307,29 @@ impl<const CN: usize> StackBlurWorkingPass<u8, CN> for HorizontalNeonStackBlurPa
                 let mut src_ptr2 = stride as usize * (yy + 2);
                 let mut src_ptr3 = stride as usize * (yy + 3);
 
-                let src_pixel0 = load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr0).cast());
-                let src_pixel1 = load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr1).cast());
-                let src_pixel2 = load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr2).cast());
-                let src_pixel3 = load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr3).cast());
+                // The last pixel of each row, read once and before anything is written;
+                // every other pixel is read and written 4 bytes at a time, see the
+                // narrow path above.
+                let edge = CN * wm as usize;
+                let edge_pixels = (
+                    load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr0 + edge)),
+                    load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr1 + edge)),
+                    load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr2 + edge)),
+                    load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr3 + edge)),
+                );
+                // The pixel at `src_ptr*` of each row, which is not the last of its row.
+                macro_rules! load_rows {
+                    () => {
+                        (
+                            load_u8_s32_fast_wide::<CN>(pixels.get_ptr(src_ptr0)),
+                            load_u8_s32_fast_wide::<CN>(pixels.get_ptr(src_ptr1)),
+                            load_u8_s32_fast_wide::<CN>(pixels.get_ptr(src_ptr2)),
+                            load_u8_s32_fast_wide::<CN>(pixels.get_ptr(src_ptr3)),
+                        )
+                    };
+                }
+                let (src_pixel0, src_pixel1, src_pixel2, src_pixel3) =
+                    if wm > 0 { load_rows!() } else { edge_pixels };
 
                 for i in 0..=radius {
                     let stack_value = stacks.get_unchecked_mut(i as usize);
@@ -301,10 +360,8 @@ impl<const CN: usize> StackBlurWorkingPass<u8, CN> for HorizontalNeonStackBlurPa
                     }
                     let stack_ptr = stacks.get_unchecked_mut((i + radius) as usize);
 
-                    let src_pixel0 = load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr0));
-                    let src_pixel1 = load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr1));
-                    let src_pixel2 = load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr2));
-                    let src_pixel3 = load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr3));
+                    let (src_pixel0, src_pixel1, src_pixel2, src_pixel3) =
+                        if i < wm { load_rows!() } else { edge_pixels };
 
                     vst1q_s32(stack_ptr.as_mut_ptr().cast(), src_pixel0);
                     vst1q_s32(stack_ptr[1..].as_mut_ptr().cast(), src_pixel1);
@@ -340,107 +397,123 @@ impl<const CN: usize> StackBlurWorkingPass<u8, CN> for HorizontalNeonStackBlurPa
                 let mut dst_ptr2 = (yy + 2) * stride as usize;
                 let mut dst_ptr3 = (yy + 3) * stride as usize;
 
-                for _ in 0..width {
-                    let casted_sum0 = vcvtq_f32_s32(sums0);
-                    let casted_sum1 = vcvtq_f32_s32(sums1);
-                    let casted_sum2 = vcvtq_f32_s32(sums2);
-                    let casted_sum3 = vcvtq_f32_s32(sums3);
+                // Writes the current output pixel of each row with `$store`.
+                macro_rules! write_pixel {
+                    ($store:ident) => {{
+                        let casted_sum0 = vcvtq_f32_s32(sums0);
+                        let casted_sum1 = vcvtq_f32_s32(sums1);
+                        let casted_sum2 = vcvtq_f32_s32(sums2);
+                        let casted_sum3 = vcvtq_f32_s32(sums3);
 
-                    let j0 = vmulq_f32(casted_sum0, mul_value);
-                    let j1 = vmulq_f32(casted_sum1, mul_value);
-                    let j2 = vmulq_f32(casted_sum2, mul_value);
-                    let j3 = vmulq_f32(casted_sum3, mul_value);
+                        let j0 = vmulq_f32(casted_sum0, mul_value);
+                        let j1 = vmulq_f32(casted_sum1, mul_value);
+                        let j2 = vmulq_f32(casted_sum2, mul_value);
+                        let j3 = vmulq_f32(casted_sum3, mul_value);
 
-                    let scaled_val0 = vcvtaq_s32_f32(j0);
-                    let scaled_val1 = vcvtaq_s32_f32(j1);
-                    let scaled_val2 = vcvtaq_s32_f32(j2);
-                    let scaled_val3 = vcvtaq_s32_f32(j3);
+                        let scaled_val0 = vcvtaq_s32_f32(j0);
+                        let scaled_val1 = vcvtaq_s32_f32(j1);
+                        let scaled_val2 = vcvtaq_s32_f32(j2);
+                        let scaled_val3 = vcvtaq_s32_f32(j3);
 
-                    store_u8_s32_x4::<CN>(
-                        (
+                        let dst = (
                             pixels.get_ptr(dst_ptr0),
                             pixels.get_ptr(dst_ptr1),
                             pixels.get_ptr(dst_ptr2),
                             pixels.get_ptr(dst_ptr3),
-                        ),
-                        int32x4x4_t(scaled_val0, scaled_val1, scaled_val2, scaled_val3),
-                    );
-
-                    dst_ptr0 += CN;
-                    dst_ptr1 += CN;
-                    dst_ptr2 += CN;
-                    dst_ptr3 += CN;
-
-                    sums0 = vsubq_s32(sums0, sum_out0);
-                    sums1 = vsubq_s32(sums1, sum_out1);
-                    sums2 = vsubq_s32(sums2, sum_out2);
-                    sums3 = vsubq_s32(sums3, sum_out3);
-
-                    stack_start = sp + div - radius;
-                    if stack_start >= div {
-                        stack_start -= div;
-                    }
-                    let stack = stacks.get_unchecked_mut(stack_start as usize);
-
-                    let stack_val0 = vld1q_s32(stack.as_ptr().cast());
-                    let stack_val1 = vld1q_s32(stack[1..].as_ptr().cast());
-                    let stack_val2 = vld1q_s32(stack[2..].as_ptr().cast());
-                    let stack_val3 = vld1q_s32(stack[3..].as_ptr().cast());
-
-                    sum_out0 = vsubq_s32(sum_out0, stack_val0);
-                    sum_out1 = vsubq_s32(sum_out1, stack_val1);
-                    sum_out2 = vsubq_s32(sum_out2, stack_val2);
-                    sum_out3 = vsubq_s32(sum_out3, stack_val3);
-
-                    if _xp < wm {
-                        src_ptr0 += CN;
-                        src_ptr1 += CN;
-                        src_ptr2 += CN;
-                        src_ptr3 += CN;
-
-                        _xp += 1;
-                    }
-
-                    let src_pixel0 = load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr0));
-                    let src_pixel1 = load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr1));
-                    let src_pixel2 = load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr2));
-                    let src_pixel3 = load_u8_s32_fast::<CN>(pixels.get_ptr(src_ptr3));
-
-                    vst1q_s32(stack.as_mut_ptr().cast(), src_pixel0);
-                    vst1q_s32(stack[1..].as_mut_ptr().cast(), src_pixel1);
-                    vst1q_s32(stack[2..].as_mut_ptr().cast(), src_pixel2);
-                    vst1q_s32(stack[3..].as_mut_ptr().cast(), src_pixel3);
-
-                    sum_in0 = vaddq_s32(sum_in0, src_pixel0);
-                    sum_in1 = vaddq_s32(sum_in1, src_pixel1);
-                    sum_in2 = vaddq_s32(sum_in2, src_pixel2);
-                    sum_in3 = vaddq_s32(sum_in3, src_pixel3);
-
-                    sums0 = vaddq_s32(sums0, sum_in0);
-                    sums1 = vaddq_s32(sums1, sum_in1);
-                    sums2 = vaddq_s32(sums2, sum_in2);
-                    sums3 = vaddq_s32(sums3, sum_in3);
-
-                    sp += 1;
-                    if sp >= div {
-                        sp = 0;
-                    }
-                    let stack = stacks.get_unchecked(sp as usize);
-                    let stack_val0 = vld1q_s32(stack.as_ptr().cast());
-                    let stack_val1 = vld1q_s32(stack[1..].as_ptr().cast());
-                    let stack_val2 = vld1q_s32(stack[2..].as_ptr().cast());
-                    let stack_val3 = vld1q_s32(stack[3..].as_ptr().cast());
-
-                    sum_out0 = vaddq_s32(sum_out0, stack_val0);
-                    sum_out1 = vaddq_s32(sum_out1, stack_val1);
-                    sum_out2 = vaddq_s32(sum_out2, stack_val2);
-                    sum_out3 = vaddq_s32(sum_out3, stack_val3);
-
-                    sum_in0 = vsubq_s32(sum_in0, stack_val0);
-                    sum_in1 = vsubq_s32(sum_in1, stack_val1);
-                    sum_in2 = vsubq_s32(sum_in2, stack_val2);
-                    sum_in3 = vsubq_s32(sum_in3, stack_val3);
+                        );
+                        $store::<CN>(
+                            dst,
+                            int32x4x4_t(scaled_val0, scaled_val1, scaled_val2, scaled_val3),
+                        );
+                    }};
                 }
+
+                // One output pixel of each row: write it, then move the window on
+                // with `$entering` as the pixels coming in.
+                macro_rules! step {
+                    ($entering:expr) => {{
+                        write_pixel!(store_u8_s32_x4_wide);
+
+                        dst_ptr0 += CN;
+                        dst_ptr1 += CN;
+                        dst_ptr2 += CN;
+                        dst_ptr3 += CN;
+
+                        sums0 = vsubq_s32(sums0, sum_out0);
+                        sums1 = vsubq_s32(sums1, sum_out1);
+                        sums2 = vsubq_s32(sums2, sum_out2);
+                        sums3 = vsubq_s32(sums3, sum_out3);
+
+                        stack_start = sp + div - radius;
+                        if stack_start >= div {
+                            stack_start -= div;
+                        }
+                        let stack = stacks.get_unchecked_mut(stack_start as usize);
+
+                        let stack_val0 = vld1q_s32(stack.as_ptr().cast());
+                        let stack_val1 = vld1q_s32(stack[1..].as_ptr().cast());
+                        let stack_val2 = vld1q_s32(stack[2..].as_ptr().cast());
+                        let stack_val3 = vld1q_s32(stack[3..].as_ptr().cast());
+
+                        sum_out0 = vsubq_s32(sum_out0, stack_val0);
+                        sum_out1 = vsubq_s32(sum_out1, stack_val1);
+                        sum_out2 = vsubq_s32(sum_out2, stack_val2);
+                        sum_out3 = vsubq_s32(sum_out3, stack_val3);
+
+                        let (src_pixel0, src_pixel1, src_pixel2, src_pixel3) = $entering;
+
+                        vst1q_s32(stack.as_mut_ptr().cast(), src_pixel0);
+                        vst1q_s32(stack[1..].as_mut_ptr().cast(), src_pixel1);
+                        vst1q_s32(stack[2..].as_mut_ptr().cast(), src_pixel2);
+                        vst1q_s32(stack[3..].as_mut_ptr().cast(), src_pixel3);
+
+                        sum_in0 = vaddq_s32(sum_in0, src_pixel0);
+                        sum_in1 = vaddq_s32(sum_in1, src_pixel1);
+                        sum_in2 = vaddq_s32(sum_in2, src_pixel2);
+                        sum_in3 = vaddq_s32(sum_in3, src_pixel3);
+
+                        sums0 = vaddq_s32(sums0, sum_in0);
+                        sums1 = vaddq_s32(sums1, sum_in1);
+                        sums2 = vaddq_s32(sums2, sum_in2);
+                        sums3 = vaddq_s32(sums3, sum_in3);
+
+                        sp += 1;
+                        if sp >= div {
+                            sp = 0;
+                        }
+                        let stack = stacks.get_unchecked(sp as usize);
+                        let stack_val0 = vld1q_s32(stack.as_ptr().cast());
+                        let stack_val1 = vld1q_s32(stack[1..].as_ptr().cast());
+                        let stack_val2 = vld1q_s32(stack[2..].as_ptr().cast());
+                        let stack_val3 = vld1q_s32(stack[3..].as_ptr().cast());
+
+                        sum_out0 = vaddq_s32(sum_out0, stack_val0);
+                        sum_out1 = vaddq_s32(sum_out1, stack_val1);
+                        sum_out2 = vaddq_s32(sum_out2, stack_val2);
+                        sum_out3 = vaddq_s32(sum_out3, stack_val3);
+
+                        sum_in0 = vsubq_s32(sum_in0, stack_val0);
+                        sum_in1 = vsubq_s32(sum_in1, stack_val1);
+                        sum_in2 = vsubq_s32(sum_in2, stack_val2);
+                        sum_in3 = vsubq_s32(sum_in3, stack_val3);
+                    }};
+                }
+
+                // while the pixel coming in is not the last one of its row
+                let fresh = wm.saturating_sub(radius + 1);
+                for _ in 0..fresh {
+                    src_ptr0 += CN;
+                    src_ptr1 += CN;
+                    src_ptr2 += CN;
+                    src_ptr3 += CN;
+                    step!(load_rows!());
+                }
+                // the window has reached the row's end: the last pixel keeps coming in
+                for _ in fresh..wm {
+                    step!(edge_pixels);
+                }
+                // the last pixel is written at its own width, and nothing follows it
+                write_pixel!(store_u8_s32_x4);
 
                 yy += 4;
             }

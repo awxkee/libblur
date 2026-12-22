@@ -27,7 +27,9 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 use crate::filter1d::arena::{Arena, make_arena_columns, make_arena_row, write_arena_row};
-use crate::filter1d::filter::{EdgeRowWriter, create_brows, vertical_border_pixel};
+use crate::filter1d::filter::{
+    EdgeRowWriter, create_brows, spread_row_stride, vertical_border_pixel,
+};
 use crate::filter1d::filter_complex_dispatch::ComplexDispatch;
 use crate::filter1d::filter_element::KernelShape;
 use crate::filter1d::filter_scan::is_symmetric_1d;
@@ -133,13 +135,15 @@ where
         threading_policy.thread_count(image_size.width as u32, image_size.height as u32) as u32;
     let pool = novtb::ThreadPool::new(thread_count as usize);
 
+    let src_stride = spread_row_stride::<Complex<F>>(image_size.width * N);
     let mut transient_image =
-        vec![Complex::<F>::default(); image_size.width * image_size.height * N];
+        vec![Complex::<F>::default(); src_stride.safe_mul(image_size.height)?];
 
     let row_handler = T::row_dispatch(is_row_kernel_symmetrical);
     transient_image
-        .tb_par_chunks_exact_mut(image_size.width * N)
+        .tb_par_chunks_exact_mut(src_stride)
         .for_each_enumerated(&pool, |y, dst_row| {
+            let dst_row = &mut dst_row[..image_size.width * N];
             let pad_w = row_kernel.len() / 2;
             let (row, arena_width) = make_arena_row::<T, N>(
                 image,
@@ -171,6 +175,7 @@ where
     let column_arena_k = make_arena_columns::<Complex<F>, N>(
         transient_image.as_slice(),
         image_size,
+        src_stride,
         column_kernel_shape,
         edge_modes.vertical,
         border_pixel,
@@ -185,7 +190,6 @@ where
 
     let column_handler = T::column_dispatch(is_column_kernel_symmetrical);
 
-    let src_stride = image_size.width * N;
     let dst_stride = destination.row_stride() as usize;
 
     // the last row of the image is not required to be padded to the full stride
@@ -303,6 +307,7 @@ where
     let column_handler = T::column_dispatch(is_column_kernel_symmetrical);
 
     let row_stride = image_size.width * N;
+    let slot_stride = spread_row_stride::<Complex<F>>(row_stride);
 
     let dest_stride = destination.row_stride() as usize;
 
@@ -319,7 +324,7 @@ where
     // Filters `rows_count` output rows starting at image row `source_y`.
     let filter_tile =
         |source_y: usize, rows_count: usize, dst_rows: &mut [T]| -> Result<(), BlurError> {
-            let mut buffer = vec![Complex::<F>::default(); row_stride * column_kernel_len];
+            let mut buffer = vec![Complex::<F>::default(); slot_stride * column_kernel_len];
 
             let pad_w = row_kernel.len() / 2;
             let mut row_buffer = vec![T::default(); image_size.width * N + pad_w * 2 * N];
@@ -347,21 +352,35 @@ where
             // the row that completes the first window
             for slot in 1..=half_kernel {
                 let read_y = source_y as i64 + slot as i64 - half_kernel as i64 - 1;
-                rows.write(&mut buffer, row_stride, slot, read_y, &mut filter_row)?;
+                rows.write(
+                    &mut buffer,
+                    slot_stride,
+                    row_stride,
+                    slot,
+                    read_y,
+                    &mut filter_row,
+                )?;
             }
 
             let mut start_ky = (half_kernel + 1) % column_kernel_len;
 
             for dy in 0..rows_count + half_kernel {
                 let read_y = (source_y + dy) as i64;
-                rows.write(&mut buffer, row_stride, start_ky, read_y, &mut filter_row)?;
+                rows.write(
+                    &mut buffer,
+                    slot_stride,
+                    row_stride,
+                    start_ky,
+                    read_y,
+                    &mut filter_row,
+                )?;
 
                 if dy >= half_kernel {
                     let mut brows = vec![buffer.as_slice(); column_kernel_len];
 
                     for (i, brow) in brows.iter_mut().enumerate() {
                         let ky = (i + start_ky + 1) % column_kernel_len;
-                        *brow = &buffer[ky * row_stride..(ky + 1) * row_stride];
+                        *brow = &buffer[ky * slot_stride..ky * slot_stride + row_stride];
                     }
 
                     let dy = dy - half_kernel;
@@ -434,7 +453,7 @@ mod tests {
             .collect()
     }
 
-    /// A 1x1 image under `Constant` keeps only the centre tap on each axis.
+    /// A 1x1 image under `Constant` keeps only the center tap on each axis.
     #[test]
     fn complex_vertical_zero_1x1() {
         let src = [65535u16];

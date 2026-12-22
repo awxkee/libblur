@@ -96,6 +96,7 @@ where
         .map(|&x| x.as_())
         .collect::<Vec<FftIntermediate>>();
     let thread_count = threading_policy.thread_count(src.width, src.height);
+    let pool = novtb::ThreadPool::new(thread_count);
     filter_2d_fft_real_impl::<T, FftIntermediate>(
         src,
         dst,
@@ -103,7 +104,7 @@ where
         kernel_shape,
         edge_modes,
         border_constant,
-        thread_count,
+        &pool,
     )
 }
 
@@ -244,7 +245,7 @@ where
 
     let mut kernel_arena = vec![Complex::<FftIntermediate>::default(); best_height * best_width];
 
-    // The kernel goes in mirrored around its centre, so the spectrum product gives correlation,
+    // The kernel goes in mirrored around its center, so the spectrum product gives correlation,
     // `dst(y, x) = sum k(i, j) * src(y + i - kh / 2, x + j - kw / 2)`, as `filter_2d` does.
     let shift_x = kernel_width as isize / 2;
     let shift_y = kernel_height as isize / 2;

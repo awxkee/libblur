@@ -72,7 +72,7 @@ fn add_column<const CN: usize>(
     histogram.n += weight * (2 * radius as i32 + 1);
 }
 
-/// Fills the histogram with the window centred on column 0 of row `y`.
+/// Fills the histogram with the window centerd on column 0 of row `y`.
 #[inline(always)]
 fn init_histogram<const CN: usize>(
     src: &[u8],
@@ -316,7 +316,7 @@ fn median_ct_stripe<const CN: usize>(
         // Kernel histogram over source columns [x - r, x + r].
         let mut kernel_coarse = [0u16; 16];
         let mut kernel_fine = [[0u16; 16]; 16];
-        // `kernel_fine[k]` holds the window centred on column `fine_at[k]`, if any.
+        // `kernel_fine[k]` holds the window centerd on column `fine_at[k]`, if any.
         let mut fine_at = [None::<i64>; 16];
 
         let x0_i = x0 as i64;

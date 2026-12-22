@@ -32,7 +32,9 @@ use std::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
-use crate::sse::{_mm_mul_ps_epi32, load_u16_s32_fast, store_u16_u32};
+use crate::sse::{
+    _mm_mul_ps_epi32, load_u16_s32_fast, load_u16_s32_fast_wide, store_u16_u32, store_u16_u32_wide,
+};
 use crate::unsafe_slice::UnsafeSlice;
 
 pub(crate) fn box_blur_horizontal_pass_sse16<const CN: usize>(
@@ -90,16 +92,50 @@ impl<const CN: usize> HorizontalExecutionUnit<CN> {
                 let mut store_2: __m128i;
                 let mut store_3: __m128i;
 
+                // The last pixel of each row, read once. Every other pixel has a neighbour
+                // after it in its row, so a 3 channel pixel is read and written as 4 values
+                // there: the 4th one read is ignored, and the 4th one written is the next
+                // pixel's first, which is written next.
+                let last = (width as usize - 1) * CN;
+                let last_0 = load_u16_s32_fast::<CN>(src.as_ptr().add(y_src_shift + last));
+                let last_1 = load_u16_s32_fast::<CN>(
+                    src.as_ptr().add(y_src_shift + src_stride as usize + last),
+                );
+                let last_2 = load_u16_s32_fast::<CN>(
+                    src.as_ptr()
+                        .add(y_src_shift + src_stride as usize * 2 + last),
+                );
+                let last_3 = load_u16_s32_fast::<CN>(
+                    src.as_ptr()
+                        .add(y_src_shift + src_stride as usize * 3 + last),
+                );
+
                 {
                     let s_ptr_0 = src.as_ptr().add(y_src_shift);
                     let s_ptr_1 = src.as_ptr().add(y_src_shift + src_stride as usize);
                     let s_ptr_2 = src.as_ptr().add(y_src_shift + src_stride as usize * 2);
                     let s_ptr_3 = src.as_ptr().add(y_src_shift + src_stride as usize * 3);
 
-                    let edge_colors_0 = load_u16_s32_fast::<CN>(s_ptr_0);
-                    let edge_colors_1 = load_u16_s32_fast::<CN>(s_ptr_1);
-                    let edge_colors_2 = load_u16_s32_fast::<CN>(s_ptr_2);
-                    let edge_colors_3 = load_u16_s32_fast::<CN>(s_ptr_3);
+                    let edge_colors_0 = if width > 1 {
+                        load_u16_s32_fast_wide::<CN>(s_ptr_0)
+                    } else {
+                        last_0
+                    };
+                    let edge_colors_1 = if width > 1 {
+                        load_u16_s32_fast_wide::<CN>(s_ptr_1)
+                    } else {
+                        last_1
+                    };
+                    let edge_colors_2 = if width > 1 {
+                        load_u16_s32_fast_wide::<CN>(s_ptr_2)
+                    } else {
+                        last_2
+                    };
+                    let edge_colors_3 = if width > 1 {
+                        load_u16_s32_fast_wide::<CN>(s_ptr_3)
+                    } else {
+                        last_3
+                    };
 
                     store_0 = _mm_mullo_epi32(edge_colors_0, v_edge_count);
                     store_1 = _mm_mullo_epi32(edge_colors_1, v_edge_count);
@@ -116,10 +152,26 @@ impl<const CN: usize> HorizontalExecutionUnit<CN> {
                         let s_ptr_2 = src.as_ptr().add(y_src_shift + src_stride as usize * 2 + px);
                         let s_ptr_3 = src.as_ptr().add(y_src_shift + src_stride as usize * 3 + px);
 
-                        let edge_colors_0 = load_u16_s32_fast::<CN>(s_ptr_0);
-                        let edge_colors_1 = load_u16_s32_fast::<CN>(s_ptr_1);
-                        let edge_colors_2 = load_u16_s32_fast::<CN>(s_ptr_2);
-                        let edge_colors_3 = load_u16_s32_fast::<CN>(s_ptr_3);
+                        let edge_colors_0 = if x < width as usize - 1 {
+                            load_u16_s32_fast_wide::<CN>(s_ptr_0)
+                        } else {
+                            last_0
+                        };
+                        let edge_colors_1 = if x < width as usize - 1 {
+                            load_u16_s32_fast_wide::<CN>(s_ptr_1)
+                        } else {
+                            last_1
+                        };
+                        let edge_colors_2 = if x < width as usize - 1 {
+                            load_u16_s32_fast_wide::<CN>(s_ptr_2)
+                        } else {
+                            last_2
+                        };
+                        let edge_colors_3 = if x < width as usize - 1 {
+                            load_u16_s32_fast_wide::<CN>(s_ptr_3)
+                        } else {
+                            last_3
+                        };
 
                         store_0 = _mm_add_epi32(store_0, edge_colors_0);
                         store_1 = _mm_add_epi32(store_1, edge_colors_1);
@@ -128,101 +180,108 @@ impl<const CN: usize> HorizontalExecutionUnit<CN> {
                     }
                 }
 
-                for x in 0..width {
-                    let px = x as usize * CN;
+                // Writes output pixel `$x` of each row; with `$store`.
+                macro_rules! write_pixel {
+                    ($x:expr, $store:ident) => {{
+                        let px = $x as usize * CN;
 
-                    {
-                        let scale_store_ps0 = _mm_cvtepi32_ps(store_0);
-                        let scale_store_ps1 = _mm_cvtepi32_ps(store_1);
-                        let scale_store_ps2 = _mm_cvtepi32_ps(store_2);
-                        let scale_store_ps3 = _mm_cvtepi32_ps(store_3);
+                        {
+                            let scale_store_ps0 = _mm_cvtepi32_ps(store_0);
+                            let scale_store_ps1 = _mm_cvtepi32_ps(store_1);
+                            let scale_store_ps2 = _mm_cvtepi32_ps(store_2);
+                            let scale_store_ps3 = _mm_cvtepi32_ps(store_3);
 
-                        let r0 = _mm_mul_ps(scale_store_ps0, v_weight);
-                        let r1 = _mm_mul_ps(scale_store_ps1, v_weight);
-                        let r2 = _mm_mul_ps(scale_store_ps2, v_weight);
-                        let r3 = _mm_mul_ps(scale_store_ps3, v_weight);
+                            let r0 = _mm_mul_ps(scale_store_ps0, v_weight);
+                            let r1 = _mm_mul_ps(scale_store_ps1, v_weight);
+                            let r2 = _mm_mul_ps(scale_store_ps2, v_weight);
+                            let r3 = _mm_mul_ps(scale_store_ps3, v_weight);
 
-                        let scale_store0 = _mm_cvtps_epi32(r0);
-                        let scale_store1 = _mm_cvtps_epi32(r1);
-                        let scale_store2 = _mm_cvtps_epi32(r2);
-                        let scale_store3 = _mm_cvtps_epi32(r3);
+                            let scale_store0 = _mm_cvtps_epi32(r0);
+                            let scale_store1 = _mm_cvtps_epi32(r1);
+                            let scale_store2 = _mm_cvtps_epi32(r2);
+                            let scale_store3 = _mm_cvtps_epi32(r3);
 
-                        let bytes_offset_0 = y_dst_shift + px;
-                        let bytes_offset_1 = y_dst_shift + dst_stride as usize + px;
-                        let bytes_offset_2 = y_dst_shift + dst_stride as usize * 2 + px;
-                        let bytes_offset_3 = y_dst_shift + dst_stride as usize * 3 + px;
-                        store_u16_u32::<CN>(
-                            unsafe_dst.get_ptr(bytes_offset_0).cast(),
-                            scale_store0,
-                        );
-                        store_u16_u32::<CN>(
-                            unsafe_dst.get_ptr(bytes_offset_1).cast(),
-                            scale_store1,
-                        );
-                        store_u16_u32::<CN>(
-                            unsafe_dst.get_ptr(bytes_offset_2).cast(),
-                            scale_store2,
-                        );
-                        store_u16_u32::<CN>(
-                            unsafe_dst.get_ptr(bytes_offset_3).cast(),
-                            scale_store3,
-                        );
-                    }
-
-                    // subtract previous
-                    {
-                        let previous_x = (x as i64 - half_kernel as i64).max(0) as usize;
-                        let previous = previous_x * CN;
-
-                        let s_ptr_0 = src.as_ptr().add(y_src_shift + previous);
-                        let s_ptr_1 = src
-                            .as_ptr()
-                            .add(y_src_shift + src_stride as usize + previous);
-                        let s_ptr_2 = src
-                            .as_ptr()
-                            .add(y_src_shift + src_stride as usize * 2 + previous);
-                        let s_ptr_3 = src
-                            .as_ptr()
-                            .add(y_src_shift + src_stride as usize * 3 + previous);
-
-                        let edge_colors_0 = load_u16_s32_fast::<CN>(s_ptr_0);
-                        let edge_colors_1 = load_u16_s32_fast::<CN>(s_ptr_1);
-                        let edge_colors_2 = load_u16_s32_fast::<CN>(s_ptr_2);
-                        let edge_colors_3 = load_u16_s32_fast::<CN>(s_ptr_3);
-
-                        store_0 = _mm_sub_epi32(store_0, edge_colors_0);
-                        store_1 = _mm_sub_epi32(store_1, edge_colors_1);
-                        store_2 = _mm_sub_epi32(store_2, edge_colors_2);
-                        store_3 = _mm_sub_epi32(store_3, edge_colors_3);
-                    }
-
-                    // add next
-                    {
-                        let next_x = (x + half_kernel + 1).min(width - 1) as usize;
-
-                        let next = next_x * CN;
-
-                        let s_ptr_0 = src.as_ptr().add(y_src_shift + next);
-                        let s_ptr_1 = src.as_ptr().add(y_src_shift + src_stride as usize + next);
-                        let s_ptr_2 = src
-                            .as_ptr()
-                            .add(y_src_shift + src_stride as usize * 2 + next);
-                        let s_ptr_3 = src
-                            .as_ptr()
-                            .add(y_src_shift + src_stride as usize * 3 + next);
-
-                        let edge_colors_0 = load_u16_s32_fast::<CN>(s_ptr_0);
-                        let edge_colors_1 = load_u16_s32_fast::<CN>(s_ptr_1);
-                        let edge_colors_2 = load_u16_s32_fast::<CN>(s_ptr_2);
-                        let edge_colors_3 = load_u16_s32_fast::<CN>(s_ptr_3);
-
-                        store_0 = _mm_add_epi32(store_0, edge_colors_0);
-                        store_1 = _mm_add_epi32(store_1, edge_colors_1);
-                        store_2 = _mm_add_epi32(store_2, edge_colors_2);
-                        store_3 = _mm_add_epi32(store_3, edge_colors_3);
-                    }
+                            let bytes_offset_0 = y_dst_shift + px;
+                            let bytes_offset_1 = y_dst_shift + dst_stride as usize + px;
+                            let bytes_offset_2 = y_dst_shift + dst_stride as usize * 2 + px;
+                            let bytes_offset_3 = y_dst_shift + dst_stride as usize * 3 + px;
+                            $store::<CN>(unsafe_dst.get_ptr(bytes_offset_0).cast(), scale_store0);
+                            $store::<CN>(unsafe_dst.get_ptr(bytes_offset_1).cast(), scale_store1);
+                            $store::<CN>(unsafe_dst.get_ptr(bytes_offset_2).cast(), scale_store2);
+                            $store::<CN>(unsafe_dst.get_ptr(bytes_offset_3).cast(), scale_store3);
+                        }
+                    }};
                 }
 
+                // Moves the window on from pixel `$x`, with `$next` as the pixels coming in.
+                macro_rules! slide {
+                    ($x:expr, $next:expr) => {{
+                        // subtract previous: it is never the last pixel of its row here
+                        {
+                            let previous_x = ($x as i64 - half_kernel as i64).max(0) as usize;
+                            let previous = previous_x * CN;
+
+                            let s_ptr_0 = src.as_ptr().add(y_src_shift + previous);
+                            let s_ptr_1 = src
+                                .as_ptr()
+                                .add(y_src_shift + src_stride as usize + previous);
+                            let s_ptr_2 = src
+                                .as_ptr()
+                                .add(y_src_shift + src_stride as usize * 2 + previous);
+                            let s_ptr_3 = src
+                                .as_ptr()
+                                .add(y_src_shift + src_stride as usize * 3 + previous);
+
+                            let edge_colors_0 = load_u16_s32_fast_wide::<CN>(s_ptr_0);
+                            let edge_colors_1 = load_u16_s32_fast_wide::<CN>(s_ptr_1);
+                            let edge_colors_2 = load_u16_s32_fast_wide::<CN>(s_ptr_2);
+                            let edge_colors_3 = load_u16_s32_fast_wide::<CN>(s_ptr_3);
+
+                            store_0 = _mm_sub_epi32(store_0, edge_colors_0);
+                            store_1 = _mm_sub_epi32(store_1, edge_colors_1);
+                            store_2 = _mm_sub_epi32(store_2, edge_colors_2);
+                            store_3 = _mm_sub_epi32(store_3, edge_colors_3);
+                        }
+
+                        // add next
+                        let (next_0, next_1, next_2, next_3) = $next;
+                        store_0 = _mm_add_epi32(store_0, next_0);
+                        store_1 = _mm_add_epi32(store_1, next_1);
+                        store_2 = _mm_add_epi32(store_2, next_2);
+                        store_3 = _mm_add_epi32(store_3, next_3);
+                    }};
+                }
+
+                // while the pixel coming in is not the last one of its row
+                let inner = (width - 1).saturating_sub(half_kernel + 1);
+                for x in 0..inner {
+                    write_pixel!(x, store_u16_u32_wide);
+                    let next = (x + half_kernel + 1) as usize * CN;
+                    slide!(
+                        x,
+                        (
+                            load_u16_s32_fast_wide::<CN>(src.as_ptr().add(y_src_shift + next)),
+                            load_u16_s32_fast_wide::<CN>(
+                                src.as_ptr().add(y_src_shift + src_stride as usize + next)
+                            ),
+                            load_u16_s32_fast_wide::<CN>(
+                                src.as_ptr()
+                                    .add(y_src_shift + src_stride as usize * 2 + next)
+                            ),
+                            load_u16_s32_fast_wide::<CN>(
+                                src.as_ptr()
+                                    .add(y_src_shift + src_stride as usize * 3 + next)
+                            ),
+                        )
+                    );
+                }
+                // the window has reached the row's end: the last pixel keeps coming in
+                for x in inner..width - 1 {
+                    write_pixel!(x, store_u16_u32_wide);
+                    slide!(x, (last_0, last_1, last_2, last_3));
+                }
+                // the last pixel is written at its own width, and nothing follows it
+                write_pixel!(width - 1, store_u16_u32);
                 yy += 4;
             }
 
@@ -232,9 +291,21 @@ impl<const CN: usize> HorizontalExecutionUnit<CN> {
 
                 let mut store;
 
+                // The last pixel of the row, read once. Every other pixel has a neighbour
+                // after it in the row, so a 3 channel pixel is read and written as 4 values
+                // there: the 4th one read is ignored, and the 4th one written is the next
+                // pixel's first, which is written next.
+                let last_px = load_u16_s32_fast::<CN>(
+                    src.as_ptr().add(y_src_shift + (width as usize - 1) * CN),
+                );
+
                 {
                     let s_ptr = src.as_ptr().add(y_src_shift);
-                    let edge_colors = load_u16_s32_fast::<CN>(s_ptr);
+                    let edge_colors = if width > 1 {
+                        load_u16_s32_fast_wide::<CN>(s_ptr)
+                    } else {
+                        last_px
+                    };
                     store = _mm_mullo_epi32(edge_colors, v_edge_count);
                 }
 
@@ -242,41 +313,64 @@ impl<const CN: usize> HorizontalExecutionUnit<CN> {
                     for x in 1usize..=half_kernel as usize {
                         let px = x.min(width as usize - 1) * CN;
                         let s_ptr = src.as_ptr().add(y_src_shift + px);
-                        let edge_colors = load_u16_s32_fast::<CN>(s_ptr);
+                        let edge_colors = if x < width as usize - 1 {
+                            load_u16_s32_fast_wide::<CN>(s_ptr)
+                        } else {
+                            last_px
+                        };
                         store = _mm_add_epi32(store, edge_colors);
                     }
                 }
 
-                for x in 0..width {
-                    let px = x as usize * CN;
+                // Writes output pixel `$x` with `$store`.
+                macro_rules! write_pixel {
+                    ($x:expr, $store:ident) => {{
+                        let px = $x as usize * CN;
 
-                    {
-                        let r0 = _mm_mul_ps(_mm_cvtepi32_ps(store), v_weight);
-                        let bytes_offset = y_dst_shift + px;
-                        let ptr = unsafe_dst.get_ptr(bytes_offset);
-                        store_u16_u32::<CN>(ptr, _mm_cvtps_epi32(r0));
-                    }
-
-                    // subtract previous
-                    {
-                        let previous_x = (x as i64 - half_kernel as i64).max(0) as usize;
-                        let previous = previous_x * CN;
-                        let s_ptr = src.as_ptr().add(y_src_shift + previous);
-                        let edge_colors = load_u16_s32_fast::<CN>(s_ptr);
-                        store = _mm_sub_epi32(store, edge_colors);
-                    }
-
-                    // add next
-                    {
-                        let next_x = (x + half_kernel + 1).min(width - 1) as usize;
-
-                        let next = next_x * CN;
-
-                        let s_ptr = src.as_ptr().add(y_src_shift + next);
-                        let edge_colors = load_u16_s32_fast::<CN>(s_ptr);
-                        store = _mm_add_epi32(store, edge_colors);
-                    }
+                        {
+                            let r0 = _mm_mul_ps(_mm_cvtepi32_ps(store), v_weight);
+                            let bytes_offset = y_dst_shift + px;
+                            let ptr = unsafe_dst.get_ptr(bytes_offset);
+                            $store::<CN>(ptr, _mm_cvtps_epi32(r0));
+                        }
+                    }};
                 }
+
+                // Moves the window on from pixel `$x`, with `$next` as the pixel coming in.
+                macro_rules! slide {
+                    ($x:expr, $next:expr) => {{
+                        // subtract previous: it is never the last pixel of the row here
+                        {
+                            let previous_x = ($x as i64 - half_kernel as i64).max(0) as usize;
+                            let previous = previous_x * CN;
+                            let s_ptr = src.as_ptr().add(y_src_shift + previous);
+                            let edge_colors = load_u16_s32_fast_wide::<CN>(s_ptr);
+                            store = _mm_sub_epi32(store, edge_colors);
+                        }
+
+                        // add next
+                        let next = $next;
+                        store = _mm_add_epi32(store, next);
+                    }};
+                }
+
+                // while the pixel coming in is not the last one of the row
+                let inner = (width - 1).saturating_sub(half_kernel + 1);
+                for x in 0..inner {
+                    write_pixel!(x, store_u16_u32_wide);
+                    let next = (x + half_kernel + 1) as usize * CN;
+                    slide!(
+                        x,
+                        load_u16_s32_fast_wide::<CN>(src.as_ptr().add(y_src_shift + next))
+                    );
+                }
+                // the window has reached the row's end: the last pixel keeps coming in
+                for x in inner..width - 1 {
+                    write_pixel!(x, store_u16_u32_wide);
+                    slide!(x, last_px);
+                }
+                // the last pixel is written at its own width, and nothing follows it
+                write_pixel!(width - 1, store_u16_u32);
             }
         }
     }

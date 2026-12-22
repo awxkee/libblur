@@ -27,6 +27,8 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 use crate::filter1d::sse::utils::_mm_opt_fmlaf_ps;
+use crate::stackblur::rows::blur_rows;
+use crate::stackblur::sse::rows_float::SseRowsFloat;
 use crate::stackblur::stack_blur_pass::StackBlurWorkingPass;
 use crate::unsafe_slice::UnsafeSlice;
 #[cfg(target_arch = "x86")]
@@ -73,7 +75,15 @@ unsafe fn stack_blur_pass_vert_sse<const CN: usize>(
         let min_x = (thread * width as usize / total_threads) * CN;
         let max_x = ((thread + 1) * width as usize / total_threads) * CN;
 
-        let mut cx = min_x;
+        // Whole vectors go row by row; the column loops below take the rest.
+        let mut cx = blur_rows::<f32, SseRowsFloat<f32, CN>>(
+            pixels,
+            stride as usize,
+            height,
+            radius,
+            min_x,
+            max_x,
+        );
 
         while cx + 4 <= max_x {
             let mut sums0 = _mm_setzero_ps();

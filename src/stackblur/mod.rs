@@ -30,8 +30,21 @@
 mod avx;
 #[deny(unused, unreachable_pub)]
 mod horizontal;
+#[cfg(any(
+    all(target_arch = "aarch64", feature = "neon"),
+    all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"),
+    all(target_arch = "x86_64", feature = "avx")
+))]
+mod horizontal_u16;
 #[cfg(all(target_arch = "aarch64", feature = "neon"))]
 mod neon;
+pub(crate) mod rows;
+#[cfg(any(
+    all(target_arch = "aarch64", feature = "neon"),
+    all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"),
+    all(target_arch = "x86_64", feature = "avx")
+))]
+mod rows_u16;
 mod sliding_window;
 #[cfg(all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"))]
 pub(crate) mod sse;

@@ -31,68 +31,120 @@ use num_traits::Float;
 
 use crate::channels_configuration::FastBlurChannels;
 use crate::edge_mode::clamp_edge;
+#[cfg(any(
+    all(target_arch = "aarch64", feature = "neon"),
+    all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"),
+    all(target_arch = "x86_64", feature = "avx")
+))]
+use crate::fast_gaussian_rows::{FG_NARROW_RADIUS, FgFloat, FgInt, FgU8Narrow};
+use crate::fast_gaussian_rows::{FgScalar, fg_vertical_rows};
 #[cfg(all(target_arch = "aarch64", feature = "neon", feature = "nightly_f16"))]
-use crate::neon::{fg_horizontal_pass_neon_f16, fg_vertical_pass_neon_f16};
+use crate::neon::fg_horizontal_pass_neon_f16;
 #[cfg(all(target_arch = "aarch64", feature = "neon"))]
-use crate::neon::{
-    fg_horizontal_pass_neon_f32, fg_horizontal_pass_neon_u8, fg_vertical_pass_neon_f32,
-    fg_vertical_pass_neon_u8,
-};
+use crate::neon::{fg_horizontal_pass_neon_f32, fg_horizontal_pass_neon_u8};
 use crate::primitives::PrimitiveCast;
+#[cfg(any(
+    all(target_arch = "aarch64", feature = "neon"),
+    all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"),
+    all(target_arch = "x86_64", feature = "avx")
+))]
+use crate::row_simd::Scaled;
+#[cfg(any(
+    all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"),
+    all(target_arch = "x86_64", feature = "avx")
+))]
+use crate::row_simd::Square;
+#[cfg(all(target_arch = "aarch64", feature = "neon"))]
+use crate::row_simd::SquareWide;
 #[cfg(all(
     any(target_arch = "x86_64", target_arch = "x86"),
     feature = "sse",
     feature = "nightly_f16"
 ))]
-use crate::sse::{fg_horizontal_pass_sse_f16, fg_vertical_pass_sse_f16};
+use crate::sse::fg_horizontal_pass_sse_f16;
 #[cfg(all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"))]
-use crate::sse::{
-    fg_horizontal_pass_sse_f32, fg_horizontal_pass_sse_u8, fg_vertical_pass_sse_f32,
-    fg_vertical_pass_sse_u8,
-};
+use crate::sse::{fg_horizontal_pass_sse_f32, fg_horizontal_pass_sse_u8};
 use crate::threading_policy::ThreadingPolicy;
 use crate::to_storage::ToStorage;
 use crate::unsafe_slice::UnsafeSlice;
+use crate::util::{ScratchBuffer, fast_gaussian_ring};
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use crate::wasm32::{fg_horizontal_pass_wasm_u8, fg_vertical_pass_wasm_u8};
 use crate::{AnisotropicRadius, BlurError, BlurImageMut, EdgeMode, EdgeMode2D};
 
 const BASE_RADIUS_I64_CUTOFF: u32 = 180;
 
-macro_rules! update_differences_inside {
-    ($dif_r:expr, $buffer_r:expr, $arr_index:expr, $d_arr_index:expr) => {{
-        let twos: J = 2i32.cast_();
-        $dif_r += unsafe { *$buffer_r.get_unchecked($arr_index) }
-            - twos * unsafe { *$buffer_r.get_unchecked($d_arr_index) };
-    }};
+/// The channels of one pixel as running values: a pass keeps one ring of
+/// these, and so reads and writes a pixel of it at once.
+#[derive(Clone, Copy)]
+pub(crate) struct Pixel<J, const CN: usize>([J; CN]);
+
+impl<J: Copy + Default, const CN: usize> Default for Pixel<J, CN> {
+    fn default() -> Self {
+        Pixel([J::default(); CN])
+    }
 }
 
-macro_rules! update_differences_out {
-    ($dif:expr, $buffer:expr, $arr_index:expr) => {{
-        let twos: J = 2i32.cast_();
-        $dif -= twos * unsafe { *$buffer.get_unchecked($arr_index) };
-    }};
-}
+impl<J: 'static + Copy, const CN: usize> Pixel<J, CN> {
+    #[inline(always)]
+    pub(crate) fn splat(value: J) -> Self {
+        Pixel([value; CN])
+    }
 
-macro_rules! update_sum_in {
-    ($bytes:expr, $bytes_offset:expr, $dif:expr, $sum:expr, $buffer:expr, $arr_index:expr) => {{
-        let v: J = $bytes[$bytes_offset].cast_();
-        $dif += v;
-        $sum += $dif;
-        unsafe {
-            *$buffer.get_unchecked_mut($arr_index) = v;
+    /// The pixel at `at`.
+    ///
+    /// # Safety
+    /// `at` is valid for reading `CN` samples.
+    #[inline(always)]
+    pub(crate) unsafe fn read<T: PrimitiveCast<J>>(at: *const T) -> Self {
+        // read as one pixel, not as `CN` samples
+        let pixel = unsafe { at.cast::<[T; CN]>().read() };
+        Pixel(pixel.map(|sample| sample.cast_()))
+    }
+
+    /// Every channel times `factor`.
+    #[inline(always)]
+    pub(crate) fn scaled(self, factor: J) -> Self
+    where
+        J: std::ops::Mul<Output = J>,
+    {
+        Pixel(self.0.map(|channel| factor * channel))
+    }
+
+    /// Writes the channels, each times `weight`, as the pixel at `at`.
+    ///
+    /// # Safety
+    /// `at` is valid for writing `CN` samples.
+    #[inline(always)]
+    pub(crate) unsafe fn write<T, M>(self, at: *mut T, weight: M)
+    where
+        T: 'static + Copy,
+        J: PrimitiveCast<M>,
+        M: Copy + std::ops::Mul<Output = M> + ToStorage<T>,
+    {
+        for (c, &sum) in self.0.iter().enumerate() {
+            let sum: M = sum.cast_();
+            unsafe { at.add(c).write((sum * weight).to_()) }
         }
-    }};
+    }
 }
 
-macro_rules! write_out_blurred {
-    ($sum:expr, $weight:expr, $bytes:expr, $bytes_offset:expr) => {{
-        let sum_f: M = $sum.cast_();
-        let new_v: T = (sum_f * $weight).to_();
-        unsafe {
-            $bytes.write($bytes_offset, new_v);
-        }
-    }};
+impl<J: Copy + std::ops::Add<Output = J>, const CN: usize> std::ops::Add for Pixel<J, CN> {
+    type Output = Self;
+
+    #[inline(always)]
+    fn add(self, other: Self) -> Self {
+        Pixel(std::array::from_fn(|c| self.0[c] + other.0[c]))
+    }
+}
+
+impl<J: Copy + std::ops::Sub<Output = J>, const CN: usize> std::ops::Sub for Pixel<J, CN> {
+    type Output = Self;
+
+    #[inline(always)]
+    fn sub(self, other: Self) -> Self {
+        Pixel(std::array::from_fn(|c| self.0[c] - other.0[c]))
+    }
 }
 
 macro_rules! impl_generic_call {
@@ -134,7 +186,7 @@ macro_rules! impl_margin_call {
     };
 }
 
-trait InitialValue {
+pub(crate) trait InitialValue {
     fn get_initial(radius: usize) -> i64;
 }
 
@@ -173,127 +225,6 @@ impl InitialValue for u16 {
 /// `T` - type of buffer
 /// `J` - accumulator type
 /// `M` - multiplication type, when weight will be applied this type will be used also
-fn fg_vertical_pass<T, J, M, const CN: usize>(
-    bytes: &UnsafeSlice<T>,
-    stride: u32,
-    width: u32,
-    height: u32,
-    radius: u32,
-    start: u32,
-    end: u32,
-    edge_mode: EdgeMode,
-) where
-    T: std::ops::AddAssign
-        + 'static
-        + std::ops::SubAssign
-        + Copy
-        + Default
-        + PrimitiveCast<J>
-        + InitialValue,
-    J: Copy
-        + Default
-        + std::ops::Mul<Output = J>
-        + std::ops::Sub<Output = J>
-        + std::ops::Add<Output = J>
-        + std::ops::AddAssign
-        + std::ops::SubAssign
-        + PrimitiveCast<M>,
-    M: Copy + std::ops::Mul<Output = M> + PrimitiveCast<T> + Float + ToStorage<T>,
-    i32: PrimitiveCast<J>,
-    i64: PrimitiveCast<J>,
-    f64: PrimitiveCast<M>,
-{
-    let zero_j: J = PrimitiveCast::cast_(0i32);
-    let mut buffer_r = [zero_j; 1024];
-    let mut buffer_g = [zero_j; 1024];
-    let mut buffer_b = [zero_j; 1024];
-    let mut buffer_a = [zero_j; 1024];
-    let radius_64 = radius as i64;
-    let height_wide = height as i64;
-    let initial: J = PrimitiveCast::cast_(T::get_initial(radius as usize));
-    let weight = PrimitiveCast::cast_(1f64 / (radius as f64 * radius as f64));
-    for x in start..width.min(end) {
-        let mut dif_r: J = 0i32.cast_();
-        let mut sum_r: J = initial;
-        let mut dif_g: J = 0i32.cast_();
-        let mut sum_g: J = initial;
-        let mut dif_b: J = 0i32.cast_();
-        let mut sum_b: J = initial;
-        let mut dif_a: J = 0i32.cast_();
-        let mut sum_a: J = initial;
-
-        let current_px = (x * CN as u32) as usize;
-
-        let start_y = 0 - 2 * radius as i64;
-        for y in start_y..height_wide {
-            if y >= 0 {
-                let current_y = (y * (stride as i64)) as usize;
-                let bytes_offset = current_y + current_px;
-
-                write_out_blurred!(sum_r, weight, bytes, bytes_offset);
-                if CN > 1 {
-                    write_out_blurred!(sum_g, weight, bytes, bytes_offset + 1);
-                }
-                if CN > 2 {
-                    write_out_blurred!(sum_b, weight, bytes, bytes_offset + 2);
-                }
-                if CN == 4 {
-                    write_out_blurred!(sum_a, weight, bytes, bytes_offset + 3);
-                }
-
-                let arr_index = ((y - radius_64) & 1023) as usize;
-                let d_arr_index = (y & 1023) as usize;
-                update_differences_inside!(dif_r, buffer_r, arr_index, d_arr_index);
-                if CN > 1 {
-                    update_differences_inside!(dif_g, buffer_g, arr_index, d_arr_index);
-                }
-                if CN > 2 {
-                    update_differences_inside!(dif_b, buffer_b, arr_index, d_arr_index);
-                }
-                if CN == 4 {
-                    update_differences_inside!(dif_a, buffer_a, arr_index, d_arr_index);
-                }
-            } else if y + radius_64 >= 0 {
-                let arr_index = (y & 1023) as usize;
-                update_differences_out!(dif_r, buffer_r, arr_index);
-                if CN > 1 {
-                    update_differences_out!(dif_g, buffer_g, arr_index);
-                }
-                if CN > 2 {
-                    update_differences_out!(dif_b, buffer_b, arr_index);
-                }
-                if CN == 4 {
-                    update_differences_out!(dif_a, buffer_a, arr_index);
-                }
-            }
-
-            let next_row_y =
-                clamp_edge!(edge_mode, y + radius_64, 0i64, height_wide) * (stride as usize);
-            let next_row_x = (x * CN as u32) as usize;
-
-            let px_idx = next_row_y + next_row_x;
-
-            let arr_index = ((y + radius_64) & 1023) as usize;
-
-            update_sum_in!(bytes, px_idx, dif_r, sum_r, buffer_r, arr_index);
-            if CN > 1 {
-                update_sum_in!(bytes, px_idx + 1, dif_g, sum_g, buffer_g, arr_index);
-            }
-            if CN > 2 {
-                update_sum_in!(bytes, px_idx + 2, dif_b, sum_b, buffer_b, arr_index);
-            }
-
-            if CN == 4 {
-                update_sum_in!(bytes, px_idx + 3, dif_a, sum_a, buffer_a, arr_index);
-            }
-        }
-    }
-}
-
-/// # Params
-/// `T` - type of buffer
-/// `J` - accumulator type
-/// `M` - multiplication type, when weight will be applied this type will be used also
 fn fg_horizontal_pass<T, J, M, const CN: usize>(
     bytes: &UnsafeSlice<T>,
     stride: u32,
@@ -304,109 +235,105 @@ fn fg_horizontal_pass<T, J, M, const CN: usize>(
     end: u32,
     edge_mode: EdgeMode,
 ) where
-    T: std::ops::AddAssign
-        + 'static
-        + std::ops::SubAssign
-        + Copy
-        + Default
-        + PrimitiveCast<J>
-        + InitialValue,
-    J: Copy
-        + Default
+    T: PrimitiveCast<J> + InitialValue,
+    J: Default
         + std::ops::Mul<Output = J>
         + std::ops::Sub<Output = J>
         + std::ops::Add<Output = J>
-        + std::ops::AddAssign
-        + std::ops::SubAssign
         + PrimitiveCast<M>,
-    M: Copy + std::ops::Mul<Output = M> + PrimitiveCast<T> + Float + ToStorage<T>,
+    M: Copy + std::ops::Mul<Output = M> + Float + ToStorage<T>,
     i32: PrimitiveCast<J>,
     f64: PrimitiveCast<M>,
     i64: PrimitiveCast<J>,
 {
-    let mut buffer_r = [0i32.cast_(); 1024];
-    let mut buffer_g = [0i32.cast_(); 1024];
-    let mut buffer_b = [0i32.cast_(); 1024];
-    let mut buffer_a = [0i32.cast_(); 1024];
+    // Every pixel of a row waits for the one before it, so one row cannot go
+    // faster than its additions follow each other; two rows side by side can.
+    let end = height.min(end);
+    let paired = start + end.saturating_sub(start) / 2 * 2;
+    let rows = fg_horizontal_rows::<T, J, M, CN, 2>;
+    rows(bytes, stride, width, radius, start, paired, edge_mode);
+    let rows = fg_horizontal_rows::<T, J, M, CN, 1>;
+    rows(bytes, stride, width, radius, paired, end, edge_mode);
+}
+
+/// Rows `from..to`, `ROWS` of them at a time, each with a ring and running
+/// values of its own; `to - from` is a multiple of `ROWS`.
+#[inline(always)]
+fn fg_horizontal_rows<T, J, M, const CN: usize, const ROWS: usize>(
+    bytes: &UnsafeSlice<T>,
+    stride: u32,
+    width: u32,
+    radius: u32,
+    from: u32,
+    to: u32,
+    edge_mode: EdgeMode,
+) where
+    T: PrimitiveCast<J> + InitialValue,
+    J: Default
+        + std::ops::Mul<Output = J>
+        + std::ops::Sub<Output = J>
+        + std::ops::Add<Output = J>
+        + PrimitiveCast<M>,
+    M: Copy + std::ops::Mul<Output = M> + Float + ToStorage<T>,
+    i32: PrimitiveCast<J>,
+    f64: PrimitiveCast<M>,
+    i64: PrimitiveCast<J>,
+{
+    if from >= to {
+        return;
+    }
+    let (ring, mask) = fast_gaussian_ring(radius, 2);
+    let mut buffers: [ScratchBuffer<Pixel<J, CN>, 1024>; ROWS] =
+        std::array::from_fn(|_| ScratchBuffer::new(ring));
+    let rings = buffers.each_mut().map(|buffer| buffer.as_mut_slice());
     let radius_64 = radius as i64;
     let width_wide = width as i64;
     let weight: M = (1f64 / (radius as f64 * radius as f64)).cast_();
     let initial: J = T::get_initial(radius as usize).cast_();
-    for y in start..height.min(end) {
-        let mut dif_r: J = 0i32.cast_();
-        let mut sum_r: J = initial;
-        let mut dif_g: J = 0i32.cast_();
-        let mut sum_g: J = initial;
-        let mut dif_b: J = 0i32.cast_();
-        let mut sum_b: J = initial;
-        let mut dif_a: J = 0i32.cast_();
-        let mut sum_a: J = initial;
+    let twos: J = 2i32.cast_();
+    let mut y = from as usize;
+    while y + ROWS <= to as usize {
+        let mut difs = [Pixel::<J, CN>::splat(0i32.cast_()); ROWS];
+        let mut sums = [Pixel::<J, CN>::splat(initial); ROWS];
+        let rows: [*mut T; ROWS] =
+            std::array::from_fn(|k| bytes.get_ptr((y + k) * stride as usize));
 
-        let current_y = ((y as i64) * (stride as i64)) as usize;
-
-        let start_x = 0 - 2 * radius_64;
-        for x in start_x..(width as i64) {
+        for x in -2 * radius_64..width_wide {
             if x >= 0 {
-                let current_px = (x * CN as i64) as usize;
-
-                let bytes_offset = current_y + current_px;
-
-                write_out_blurred!(sum_r, weight, bytes, bytes_offset);
-                if CN > 1 {
-                    write_out_blurred!(sum_g, weight, bytes, bytes_offset + 1);
-                }
-                if CN > 2 {
-                    write_out_blurred!(sum_b, weight, bytes, bytes_offset + 2);
-                }
-                if CN == 4 {
-                    write_out_blurred!(sum_a, weight, bytes, bytes_offset + 3);
-                }
-
-                let arr_index = ((x - radius_64) & 1023) as usize;
-                let d_arr_index = (x & 1023) as usize;
-                update_differences_inside!(dif_r, buffer_r, arr_index, d_arr_index);
-                if CN > 1 {
-                    update_differences_inside!(dif_g, buffer_g, arr_index, d_arr_index);
-                }
-                if CN > 2 {
-                    update_differences_inside!(dif_b, buffer_b, arr_index, d_arr_index);
-                }
-                if CN == 4 {
-                    update_differences_inside!(dif_a, buffer_a, arr_index, d_arr_index);
+                let leaving = ((x - radius_64) & mask) as usize;
+                let center = (x & mask) as usize;
+                for k in 0..ROWS {
+                    unsafe {
+                        sums[k].write(rows[k].add(x as usize * CN), weight);
+                        let (leaving, center) = (
+                            *rings[k].get_unchecked(leaving),
+                            *rings[k].get_unchecked(center),
+                        );
+                        difs[k] = difs[k] + (leaving - center.scaled(twos));
+                    }
                 }
             } else if x + radius_64 >= 0 {
-                let arr_index = (x & 1023) as usize;
-                update_differences_out!(dif_r, buffer_r, arr_index);
-                if CN > 1 {
-                    update_differences_out!(dif_g, buffer_g, arr_index);
-                }
-                if CN > 2 {
-                    update_differences_out!(dif_b, buffer_b, arr_index);
-                }
-                if CN == 4 {
-                    update_differences_out!(dif_a, buffer_a, arr_index);
+                let center = (x & mask) as usize;
+                for k in 0..ROWS {
+                    let center = unsafe { *rings[k].get_unchecked(center) };
+                    difs[k] = difs[k] - center.scaled(twos);
                 }
             }
 
-            let next_row_y = (y as usize) * (stride as usize);
-            let next_row_x = clamp_edge!(edge_mode, x + radius_64, 0, width_wide) * CN;
-
-            let bytes_offset = next_row_y + next_row_x;
-
-            let arr_index = ((x + radius_64) & 1023) as usize;
-
-            update_sum_in!(bytes, bytes_offset, dif_r, sum_r, buffer_r, arr_index);
-            if CN > 1 {
-                update_sum_in!(bytes, bytes_offset + 1, dif_g, sum_g, buffer_g, arr_index);
-            }
-            if CN > 2 {
-                update_sum_in!(bytes, bytes_offset + 2, dif_b, sum_b, buffer_b, arr_index);
-            }
-
-            if CN == 4 {
-                update_sum_in!(bytes, bytes_offset + 3, dif_a, sum_a, buffer_a, arr_index);
+            // by the edge rule, as the row is when the pixel is taken in: at
+            // its end that may be a pixel this pass has already written
+            let next = clamp_edge!(edge_mode, x + radius_64, 0, width_wide) * CN;
+            let entering = ((x + radius_64) & mask) as usize;
+            for k in 0..ROWS {
+                unsafe {
+                    let pixel = Pixel::read(rows[k].add(next).cast_const());
+                    difs[k] = difs[k] + pixel;
+                    sums[k] = sums[k] + difs[k];
+                    *rings[k].get_unchecked_mut(entering) = pixel;
+                }
             }
         }
+        y += ROWS;
     }
 }
 
@@ -434,31 +361,31 @@ impl FastGaussianDispatchProvider<u16> for u16 {
     ) -> fn(&UnsafeSlice<u16>, u32, u32, u32, u32, u32, u32, EdgeMode) {
         #[cfg(all(target_arch = "aarch64", feature = "neon"))]
         {
-            use crate::neon::fg_vertical_pass_neon_u16;
+            use crate::neon::Neon;
             if BASE_RADIUS_I64_CUTOFF > radius {
-                return fg_vertical_pass_neon_u16::<CN>;
+                return fg_vertical_rows::<u16, FgInt<u16, Neon, Scaled<SquareWide>>, CN>;
             }
         }
         #[cfg(all(target_arch = "x86_64", feature = "avx"))]
         {
             let has_avx = std::arch::is_x86_feature_detected!("avx2");
             if has_avx && BASE_RADIUS_I64_CUTOFF > radius {
-                use crate::avx::fg_vertical_pass_avx_u16;
-                return fg_vertical_pass_avx_u16::<CN>;
+                use crate::avx::Avx2;
+                return fg_vertical_rows::<u16, FgInt<u16, Avx2, Scaled<Square>>, CN>;
             }
         }
         #[cfg(all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"))]
         {
             let is_sse_available = std::arch::is_x86_feature_detected!("sse4.1");
             if is_sse_available && BASE_RADIUS_I64_CUTOFF > radius {
-                use crate::sse::fg_vertical_pass_sse_u16;
-                return fg_vertical_pass_sse_u16::<CN>;
+                use crate::sse::Sse41;
+                return fg_vertical_rows::<u16, FgInt<u16, Sse41, Scaled<Square>>, CN>;
             }
         }
         if BASE_RADIUS_I64_CUTOFF > radius {
-            fg_vertical_pass::<u16, i32, f32, CN>
+            fg_vertical_rows::<u16, FgScalar<u16, i32, f32>, CN>
         } else {
-            fg_vertical_pass::<u16, i64, f64, CN>
+            fg_vertical_rows::<u16, FgScalar<u16, i64, f64>, CN>
         }
     }
 
@@ -497,6 +424,77 @@ impl FastGaussianDispatchProvider<u16> for u16 {
 }
 
 impl FastGaussianDispatchProvider<u8> for u8 {
+    fn get_vertical<const CN: usize>(
+        radius: u32,
+    ) -> fn(&UnsafeSlice<u8>, u32, u32, u32, u32, u32, u32, EdgeMode) {
+        let mut _dispatcher_vertical: fn(&UnsafeSlice<u8>, u32, u32, u32, u32, u32, u32, EdgeMode) =
+            if BASE_RADIUS_I64_CUTOFF > radius {
+                fg_vertical_rows::<u8, FgScalar<u8, i32, f32>, CN>
+            } else {
+                fg_vertical_rows::<u8, FgScalar<u8, i64, f64>, CN>
+            };
+        #[cfg(all(target_arch = "aarch64", feature = "sve"))]
+        {
+            if std::arch::is_aarch64_feature_detected!("sve2") {
+                use crate::sve::fg_vertical_pass_neon_u8_sve;
+                return fg_vertical_pass_neon_u8_sve::<CN>;
+            }
+        }
+        #[cfg(all(target_arch = "aarch64", feature = "neon"))]
+        {
+            use crate::neon::Neon;
+            if BASE_RADIUS_I64_CUTOFF > radius {
+                _dispatcher_vertical = if radius <= FG_NARROW_RADIUS {
+                    fg_vertical_rows::<u8, FgU8Narrow<Neon, Scaled<SquareWide>>, CN>
+                } else {
+                    fg_vertical_rows::<u8, FgInt<u8, Neon, Scaled<SquareWide>>, CN>
+                };
+                #[cfg(feature = "rdm")]
+                {
+                    if std::arch::is_aarch64_feature_detected!("rdm") {
+                        use crate::neon::Q31;
+                        _dispatcher_vertical = if radius <= FG_NARROW_RADIUS {
+                            fg_vertical_rows::<u8, FgU8Narrow<Neon, Q31<2>>, CN>
+                        } else {
+                            fg_vertical_rows::<u8, FgInt<u8, Neon, Q31<2>>, CN>
+                        };
+                    }
+                }
+            }
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            if BASE_RADIUS_I64_CUTOFF > radius {
+                _dispatcher_vertical = fg_vertical_pass_wasm_u8::<CN>;
+            }
+        }
+        #[cfg(all(target_arch = "x86_64", feature = "avx"))]
+        {
+            let has_avx = std::arch::is_x86_feature_detected!("avx2");
+            if has_avx && BASE_RADIUS_I64_CUTOFF > radius {
+                use crate::avx::Avx2;
+                return if radius <= FG_NARROW_RADIUS {
+                    fg_vertical_rows::<u8, FgU8Narrow<Avx2, Scaled<Square>>, CN>
+                } else {
+                    fg_vertical_rows::<u8, FgInt<u8, Avx2, Scaled<Square>>, CN>
+                };
+            }
+        }
+        #[cfg(all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"))]
+        {
+            let is_sse_available = std::arch::is_x86_feature_detected!("sse4.1");
+            if is_sse_available && BASE_RADIUS_I64_CUTOFF > radius {
+                use crate::sse::Sse41;
+                _dispatcher_vertical = if radius <= FG_NARROW_RADIUS {
+                    fg_vertical_rows::<u8, FgU8Narrow<Sse41, Scaled<Square>>, CN>
+                } else {
+                    fg_vertical_rows::<u8, FgInt<u8, Sse41, Scaled<Square>>, CN>
+                };
+            }
+        }
+        _dispatcher_vertical
+    }
+
     fn get_horizontal<const CN: usize>(
         radius: u32,
     ) -> fn(&UnsafeSlice<u8>, u32, u32, u32, u32, u32, u32, EdgeMode) {
@@ -557,67 +555,6 @@ impl FastGaussianDispatchProvider<u8> for u8 {
         }
         _dispatcher_horizontal
     }
-
-    fn get_vertical<const CN: usize>(
-        radius: u32,
-    ) -> fn(&UnsafeSlice<u8>, u32, u32, u32, u32, u32, u32, EdgeMode) {
-        let mut _dispatcher_vertical: fn(
-            bytes: &UnsafeSlice<u8>,
-            stride: u32,
-            width: u32,
-            height: u32,
-            radius: u32,
-            start: u32,
-            end: u32,
-            EdgeMode,
-        ) = if BASE_RADIUS_I64_CUTOFF > radius {
-            fg_vertical_pass::<u8, i32, f32, CN>
-        } else {
-            fg_vertical_pass::<u8, i64, f64, CN>
-        };
-        #[cfg(all(target_arch = "aarch64", feature = "sve"))]
-        {
-            if std::arch::is_aarch64_feature_detected!("sve2") {
-                use crate::sve::fg_vertical_pass_neon_u8_sve;
-                return fg_vertical_pass_neon_u8_sve::<CN>;
-            }
-        }
-        #[cfg(all(target_arch = "aarch64", feature = "neon"))]
-        {
-            if BASE_RADIUS_I64_CUTOFF > radius {
-                _dispatcher_vertical = fg_vertical_pass_neon_u8::<CN>;
-                #[cfg(feature = "rdm")]
-                {
-                    if std::arch::is_aarch64_feature_detected!("rdm") {
-                        use crate::neon::fg_vertical_pass_neon_u8_rdm;
-                        _dispatcher_vertical = fg_vertical_pass_neon_u8_rdm::<CN>;
-                    }
-                }
-            }
-        }
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        {
-            if BASE_RADIUS_I64_CUTOFF > radius {
-                _dispatcher_vertical = fg_vertical_pass_wasm_u8::<CN>;
-            }
-        }
-        #[cfg(all(target_arch = "x86_64", feature = "avx"))]
-        {
-            let has_avx = std::arch::is_x86_feature_detected!("avx2");
-            if has_avx && BASE_RADIUS_I64_CUTOFF > radius {
-                use crate::avx::fg_vertical_pass_avx_u8;
-                return fg_vertical_pass_avx_u8::<CN>;
-            }
-        }
-        #[cfg(all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"))]
-        {
-            let is_sse_available = std::arch::is_x86_feature_detected!("sse4.1");
-            if is_sse_available && BASE_RADIUS_I64_CUTOFF > radius {
-                _dispatcher_vertical = fg_vertical_pass_sse_u8::<CN>;
-            }
-        }
-        _dispatcher_vertical
-    }
 }
 
 impl FastGaussianDispatchProvider<f32> for f32 {
@@ -625,37 +562,47 @@ impl FastGaussianDispatchProvider<f32> for f32 {
         radius: u32,
     ) -> fn(&UnsafeSlice<f32>, u32, u32, u32, u32, u32, u32, EdgeMode) {
         let mut _dispatcher_vertical: fn(
-            bytes: &UnsafeSlice<f32>,
-            stride: u32,
-            width: u32,
-            height: u32,
-            radius: u32,
-            start: u32,
-            end: u32,
+            &UnsafeSlice<f32>,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
             EdgeMode,
         ) = if BASE_RADIUS_I64_CUTOFF > radius {
-            fg_vertical_pass::<f32, f32, f32, CN>
+            fg_vertical_rows::<f32, FgScalar<f32, f32, f32>, CN>
         } else {
-            fg_vertical_pass::<f32, f64, f64, CN>
+            fg_vertical_rows::<f32, FgScalar<f32, f64, f64>, CN>
         };
         #[cfg(all(target_arch = "x86_64", feature = "avx"))]
         {
             let has_avx = std::arch::is_x86_feature_detected!("avx2");
             if has_avx {
-                use crate::avx::fg_vertical_pass_avx_f32;
-                return fg_vertical_pass_avx_f32::<CN>;
+                use crate::avx::{Avx2, Avx2Fma};
+                return if std::arch::is_x86_feature_detected!("fma") {
+                    fg_vertical_rows::<f32, FgFloat<f32, Avx2Fma, true>, CN>
+                } else {
+                    fg_vertical_rows::<f32, FgFloat<f32, Avx2, false>, CN>
+                };
             }
         }
         #[cfg(all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"))]
         {
             let is_sse_available = std::arch::is_x86_feature_detected!("sse4.1");
             if is_sse_available {
-                _dispatcher_vertical = fg_vertical_pass_sse_f32::<CN>;
+                use crate::sse::{Sse41, Sse41Fma};
+                _dispatcher_vertical = if std::arch::is_x86_feature_detected!("fma") {
+                    fg_vertical_rows::<f32, FgFloat<f32, Sse41Fma, true>, CN>
+                } else {
+                    fg_vertical_rows::<f32, FgFloat<f32, Sse41, false>, CN>
+                };
             }
         }
         #[cfg(all(target_arch = "aarch64", feature = "neon"))]
         {
-            _dispatcher_vertical = fg_vertical_pass_neon_f32::<CN>;
+            use crate::neon::Neon;
+            _dispatcher_vertical = fg_vertical_rows::<f32, FgFloat<f32, Neon, true>, CN>;
         }
         _dispatcher_vertical
     }
@@ -706,29 +653,31 @@ impl FastGaussianDispatchProvider<f16> for f16 {
         radius: u32,
     ) -> fn(&UnsafeSlice<f16>, u32, u32, u32, u32, u32, u32, EdgeMode) {
         let mut _dispatcher_vertical: fn(
-            bytes: &UnsafeSlice<f16>,
-            stride: u32,
-            width: u32,
-            height: u32,
-            radius: u32,
-            start: u32,
-            end: u32,
+            &UnsafeSlice<f16>,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
             EdgeMode,
         ) = if BASE_RADIUS_I64_CUTOFF > radius {
-            fg_vertical_pass::<f16, f32, f32, CN>
+            fg_vertical_rows::<f16, FgScalar<f16, f32, f32>, CN>
         } else {
-            fg_vertical_pass::<f16, f64, f64, CN>
+            fg_vertical_rows::<f16, FgScalar<f16, f64, f64>, CN>
         };
         #[cfg(all(target_arch = "aarch64", feature = "neon"))]
         {
-            _dispatcher_vertical = fg_vertical_pass_neon_f16::<CN>;
+            use crate::neon::Neon;
+            _dispatcher_vertical = fg_vertical_rows::<f16, FgFloat<f16, Neon, false>, CN>;
         }
         #[cfg(all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"))]
         {
             if std::arch::is_x86_feature_detected!("sse4.1")
                 && std::arch::is_x86_feature_detected!("f16c")
             {
-                _dispatcher_vertical = fg_vertical_pass_sse_f16::<f16, CN>;
+                use crate::sse::Sse41F16c;
+                _dispatcher_vertical = fg_vertical_rows::<f16, FgFloat<f16, Sse41F16c, false>, CN>;
             }
         }
         _dispatcher_vertical
@@ -942,7 +891,7 @@ pub fn fast_gaussian_u16(
 /// # Arguments
 ///
 /// * `image` - Image to work in place, see [BlurImageMut] for more info.
-/// * `radius` - almost any radius is supported.
+/// * `radius` - a radius up to 65535 is supported.
 /// * `transfer_function` - Transfer function in linear colorspace.
 /// * `edge_mode` - Edge handling mode, *Kernel clip* is not supported!
 ///
@@ -960,7 +909,8 @@ pub fn fast_gaussian_f32(
     let height = image.height;
     let channels = image.channels;
     let data = image.data.borrow_mut();
-    let radius = AnisotropicRadius::create(radius.x_axis.max(1), radius.y_axis.max(1));
+    // The ring and the rows a pass keeps grow with the radius.
+    let radius = radius.clamp(1, 65535);
     impl_margin_call!(
         f32,
         channels,
@@ -984,7 +934,7 @@ pub fn fast_gaussian_f32(
 /// # Arguments
 ///
 /// * `image` - Image to work in place, see [BlurImageMut] for more info.
-/// * `radius` - almost any radius is supported.
+/// * `radius` - a radius up to 65535 is supported.
 /// * `threading_policy` - Threads usage policy.
 /// * `edge_mode` - Edge handling mode, *Kernel clip* is not supported!
 ///
@@ -1004,7 +954,8 @@ pub fn fast_gaussian_f16(
     let height = image.height;
     let channels = image.channels;
     let data = image.data.borrow_mut();
-    let radius = AnisotropicRadius::create(radius.x_axis.max(1), radius.y_axis.max(1));
+    // The ring and the rows a pass keeps grow with the radius.
+    let radius = radius.clamp(1, 65535);
     impl_margin_call!(
         f16,
         channels,
@@ -1022,6 +973,19 @@ pub fn fast_gaussian_f16(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fast_gaussian_rows::testing::check_row_equals_column;
+
+    /// The ring of a pass has to hold the last `2 * radius` samples: past
+    /// radius 512 that is more than the 1024 it once always had.
+    #[test]
+    fn row_blurs_as_column_at_any_radius() {
+        let unit = |bits: u32| (bits >> 8) as f32 / (1u32 << 24) as f32;
+        let radii = [1, 9, 179, 180, 512, 513, 700];
+        check_row_equals_column!(f32, FastGaussianDispatchProvider, &radii, unit);
+        #[cfg(feature = "nightly_f16")]
+        check_row_equals_column!(f16, FastGaussianDispatchProvider, &radii, |v| unit(v)
+            as f16);
+    }
 
     fn lcg_rand(state: &mut u64) -> u64 {
         *state = state

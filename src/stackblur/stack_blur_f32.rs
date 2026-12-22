@@ -174,7 +174,7 @@ fn stack_blur_worker_vertical(
 ///
 /// # Arguments
 /// * `image` - mutable buffer contains image data that will be used as a source and destination.
-/// * `radius` - radius almost is not limited, minimum is one.
+/// * `radius` - radius is limited to 65535, minimum is one.
 /// * `threading_policy` - Threads usage policy
 ///
 /// # Complexity
@@ -185,7 +185,8 @@ pub fn stack_blur_f32(
     threading_policy: ThreadingPolicy,
 ) -> Result<(), BlurError> {
     image.check_layout(None)?;
-    let radius = radius.max(1);
+    // `radius * 2 + 1` slots are kept a pixel, counted in `u32`.
+    let radius = radius.clamp(1, 65535);
     let thread_count = threading_policy.thread_count(image.width, image.height) as u32;
     let stride = image.row_stride();
     let width = image.width;

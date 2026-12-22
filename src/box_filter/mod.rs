@@ -30,6 +30,11 @@ mod avx;
 mod box_blur;
 #[cfg(all(target_arch = "aarch64", feature = "neon"))]
 mod neon;
+#[cfg(any(
+    all(target_arch = "aarch64", feature = "neon"),
+    all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse")
+))]
+mod plane_rows;
 #[cfg(all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"))]
 mod sse;
 #[cfg(all(target_arch = "aarch64", feature = "sve"))]
@@ -190,5 +195,103 @@ mod tests {
         test_box_rgb_f32(71, ThreadingPolicy::Single);
         test_box_rgb_f32(5, ThreadingPolicy::Adaptive);
         test_box_rgb_f32(71, ThreadingPolicy::Adaptive);
+    }
+    /// Blurs `src` (`width` by `height`, one channel) with the kernels given.
+    fn box_plane(
+        src: &[u8],
+        width: u32,
+        height: u32,
+        x_axis_kernel: u32,
+        y_axis_kernel: u32,
+        threading_policy: ThreadingPolicy,
+    ) -> Vec<u8> {
+        let image = BlurImage::borrow(src, width, height, FastBlurChannels::Plane);
+        let mut dst = BlurImageMut::alloc(width, height, FastBlurChannels::Plane);
+        let parameters = BoxBlurParameters {
+            x_axis_kernel,
+            y_axis_kernel,
+        };
+        box_blur(&image, &mut dst, parameters, threading_policy).unwrap();
+        dst.data.borrow().to_vec()
+    }
+
+    /// A kernel of 1 leaves its axis alone, with one thread and with several.
+    #[test]
+    fn test_box_u8_kernel_of_one_keeps_its_axis() {
+        let (width, height) = (96u32, 80u32);
+        let threads = ThreadingPolicy::Fixed(std::num::NonZeroUsize::new(4).unwrap());
+        for policy in [ThreadingPolicy::Single, threads] {
+            // nothing to average: the image stays as bright as it was
+            let flat = vec![200u8; (width * height) as usize];
+            for (x_kernel, y_kernel) in [(5, 1), (1, 5), (1, 1), (31, 1), (1, 31)] {
+                let blurred = box_plane(&flat, width, height, x_kernel, y_kernel, policy);
+                assert!(
+                    blurred.iter().all(|&v| v == 200),
+                    "kernel {x_kernel}x{y_kernel}"
+                );
+            }
+
+            // every row alike: blurring down changes nothing, so a kernel of 5
+            // down gives what a kernel of 1 down has to give
+            let rows_alike: Vec<u8> = (0..width * height)
+                .map(|i| ((i % width) * 37 % 251) as u8)
+                .collect();
+            for kernel in [3, 5, 31] {
+                assert_eq!(
+                    box_plane(&rows_alike, width, height, kernel, 1, policy),
+                    box_plane(&rows_alike, width, height, kernel, 5, policy),
+                    "kernel {kernel} across"
+                );
+            }
+            // every column alike: the same for blurring across
+            let columns_alike: Vec<u8> = (0..width * height)
+                .map(|i| ((i / width) * 37 % 251) as u8)
+                .collect();
+            for kernel in [3, 5, 31] {
+                assert_eq!(
+                    box_plane(&columns_alike, width, height, 1, kernel, policy),
+                    box_plane(&columns_alike, width, height, 5, kernel, policy),
+                    "kernel {kernel} down"
+                );
+            }
+
+            // and 1x1 is the image itself
+            assert_eq!(
+                box_plane(&rows_alike, width, height, 1, 1, policy),
+                rows_alike
+            );
+        }
+    }
+    /// The widest windows that still sum up in 16 bits, and the first that do
+    /// not: an image of the largest value has to stay as it is.
+    #[test]
+    fn test_box_u8_bright_image_stays_bright() {
+        let (width, height) = (64u32, 24u32);
+        let threads = ThreadingPolicy::Fixed(std::num::NonZeroUsize::new(3).unwrap());
+        for channels in [
+            FastBlurChannels::Plane,
+            FastBlurChannels::Channels3,
+            FastBlurChannels::Channels4,
+        ] {
+            let src = vec![255u8; (width * height) as usize * channels.channels()];
+            let image = BlurImage::borrow(&src, width, height, channels);
+            for radius in [100u32, 118, 119, 127, 128, 129, 130, 180, 239, 240, 300] {
+                for policy in [ThreadingPolicy::Single, threads] {
+                    for (x_kernel, y_kernel) in [(radius * 2 + 1, 3), (3, radius * 2 + 1)] {
+                        let mut dst = BlurImageMut::alloc(width, height, channels);
+                        let parameters = BoxBlurParameters {
+                            x_axis_kernel: x_kernel,
+                            y_axis_kernel: y_kernel,
+                        };
+                        box_blur(&image, &mut dst, parameters, policy).unwrap();
+                        assert!(
+                            dst.data.borrow().iter().all(|&v| v == 255),
+                            "kernel {x_kernel}x{y_kernel}, {} channel(s)",
+                            channels.channels()
+                        );
+                    }
+                }
+            }
+        }
     }
 }

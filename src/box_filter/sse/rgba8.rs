@@ -32,7 +32,10 @@ use std::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
-use crate::sse::{_mm_mul_ps_epi32, load_u8_s32_fast, store_u8_u32, write_u8};
+use crate::sse::{
+    _mm_mul_ps_epi32, load_u8_s32_fast, load_u8_s32_fast_wide, store_u8_u32, store_u8_u32_wide,
+    write_u8,
+};
 use crate::unsafe_slice::UnsafeSlice;
 
 pub(crate) fn box_blur_horizontal_pass_sse<const CHANNELS: usize>(
@@ -327,9 +330,20 @@ fn box_blur_horizontal_pass_impl<const CN: usize>(
 
             let mut store;
 
+            // The last pixel of the row, read once. Every other pixel has a neighbour
+            // after it in the row, so a 3 channel pixel is read and written as 4 values
+            // there: the 4th one read is ignored, and the 4th one written is the next
+            // pixel's first, which is written next.
+            let last_px =
+                load_u8_s32_fast::<CN>(src.as_ptr().add(y_src_shift + (width as usize - 1) * CN));
+
             {
                 let s_ptr = src.as_ptr().add(y_src_shift);
-                let edge_colors = load_u8_s32_fast::<CN>(s_ptr);
+                let edge_colors = if width > 1 {
+                    load_u8_s32_fast_wide::<CN>(s_ptr)
+                } else {
+                    last_px
+                };
                 store = _mm_madd_epi16(edge_colors, v_edge_count);
             }
 
@@ -379,41 +393,64 @@ fn box_blur_horizontal_pass_impl<const CN: usize>(
                 for x in jx..=half_kernel as usize {
                     let px = x.min(width as usize - 1) * CN;
                     let s_ptr = src.as_ptr().add(y_src_shift + px);
-                    let edge_colors = load_u8_s32_fast::<CN>(s_ptr);
+                    let edge_colors = if x < width as usize - 1 {
+                        load_u8_s32_fast_wide::<CN>(s_ptr)
+                    } else {
+                        last_px
+                    };
                     store = _mm_add_epi32(store, edge_colors);
                 }
             }
 
-            for x in 0..width {
-                let px = x as usize * CN;
+            // Writes output pixel `$x` with `$store`.
+            macro_rules! write_pixel {
+                ($x:expr, $store:ident) => {{
+                    let px = $x as usize * CN;
 
-                {
-                    let r0 = _mm_mul_ps(_mm_cvtepi32_ps(store), v_weight);
-                    let bytes_offset = y_dst_shift + px;
-                    let ptr = unsafe_dst.get_ptr(bytes_offset);
-                    store_u8_u32::<CN>(ptr, _mm_cvtps_epi32(r0));
-                }
-
-                // subtract previous
-                {
-                    let previous_x = (x as i64 - half_kernel as i64).max(0) as usize;
-                    let previous = previous_x * CN;
-                    let s_ptr = src.as_ptr().add(y_src_shift + previous);
-                    let edge_colors = load_u8_s32_fast::<CN>(s_ptr);
-                    store = _mm_sub_epi32(store, edge_colors);
-                }
-
-                // add next
-                {
-                    let next_x = (x + half_kernel + 1).min(width - 1) as usize;
-
-                    let next = next_x * CN;
-
-                    let s_ptr = src.as_ptr().add(y_src_shift + next);
-                    let edge_colors = load_u8_s32_fast::<CN>(s_ptr);
-                    store = _mm_add_epi32(store, edge_colors);
-                }
+                    {
+                        let r0 = _mm_mul_ps(_mm_cvtepi32_ps(store), v_weight);
+                        let bytes_offset = y_dst_shift + px;
+                        let ptr = unsafe_dst.get_ptr(bytes_offset);
+                        $store::<CN>(ptr, _mm_cvtps_epi32(r0));
+                    }
+                }};
             }
+
+            // Moves the window on from pixel `$x`, with `$next` as the pixel coming in.
+            macro_rules! slide {
+                ($x:expr, $next:expr) => {{
+                    // subtract previous: it is never the last pixel of the row here
+                    {
+                        let previous_x = ($x as i64 - half_kernel as i64).max(0) as usize;
+                        let previous = previous_x * CN;
+                        let s_ptr = src.as_ptr().add(y_src_shift + previous);
+                        let edge_colors = load_u8_s32_fast_wide::<CN>(s_ptr);
+                        store = _mm_sub_epi32(store, edge_colors);
+                    }
+
+                    // add next
+                    let next = $next;
+                    store = _mm_add_epi32(store, next);
+                }};
+            }
+
+            // while the pixel coming in is not the last one of the row
+            let inner = (width - 1).saturating_sub(half_kernel + 1);
+            for x in 0..inner {
+                write_pixel!(x, store_u8_u32_wide);
+                let next = (x + half_kernel + 1) as usize * CN;
+                slide!(
+                    x,
+                    load_u8_s32_fast_wide::<CN>(src.as_ptr().add(y_src_shift + next))
+                );
+            }
+            // the window has reached the row's end: the last pixel keeps coming in
+            for x in inner..width - 1 {
+                write_pixel!(x, store_u8_u32_wide);
+                slide!(x, last_px);
+            }
+            // the last pixel is written at its own width, and nothing follows it
+            write_pixel!(width - 1, store_u8_u32);
         }
     }
 }

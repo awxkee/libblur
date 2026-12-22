@@ -136,22 +136,22 @@ fn box_blur_horizontal_pass_sve_impl<const CN: usize>(
                     let bytes_offset_3 = y_dst_shift + dst_stride as usize * 3 + px;
                     svst1b_u32(
                         pv_cn,
-                        dst.get(bytes_offset_0),
+                        dst.get_ptr(bytes_offset_0),
                         svreinterpret_u32_s32(scale_store0),
                     );
                     svst1b_u32(
                         pv_cn,
-                        dst.get(bytes_offset_1),
+                        dst.get_ptr(bytes_offset_1),
                         svreinterpret_u32_s32(scale_store1),
                     );
                     svst1b_u32(
                         pv_cn,
-                        dst.get(bytes_offset_2),
+                        dst.get_ptr(bytes_offset_2),
                         svreinterpret_u32_s32(scale_store2),
                     );
                     svst1b_u32(
                         pv_cn,
-                        dst.get(bytes_offset_3),
+                        dst.get_ptr(bytes_offset_3),
                         svreinterpret_u32_s32(scale_store3),
                     );
                 }
@@ -231,7 +231,7 @@ fn box_blur_horizontal_pass_sve_impl<const CN: usize>(
                 {
                     svst1b_u32(
                         pv_cn,
-                        dst.get(bytes_offset),
+                        dst.get_ptr(bytes_offset),
                         svreinterpret_u32_s32(scale_store),
                     );
                 }

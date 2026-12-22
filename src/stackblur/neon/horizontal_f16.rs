@@ -142,8 +142,8 @@ impl<const CN: usize> HorizontalNeonStackBlurPassFloat16<CN> {
                     if sp >= div {
                         sp = 0;
                     }
-                    let stack = stacks.as_mut_ptr().add(sp as usize * 4);
-                    let stack_val = vld1q_f32(stack.cast());
+                    let stack = stacks.get_unchecked(sp as usize);
+                    let stack_val = vld1q_f32(stack.as_ptr().cast());
 
                     sum_out = vaddq_f32(sum_out, stack_val);
                     sum_in = vsubq_f32(sum_in, stack_val);
