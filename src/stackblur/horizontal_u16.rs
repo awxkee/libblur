@@ -27,11 +27,12 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 //! The stack blur for `u16` with vectors, for the radii whose sums fit 32
-//! bits. Both passes make a sample of a sum as the scalar passes do, through
-//! `f32` with the fraction dropped, so the output is the same to the bit.
-use crate::stackblur::rows::blur_rows;
-use crate::stackblur::rows_u16::RowsU16;
-use crate::stackblur::vertical::ScalarRows;
+//! bits. Both passes divide exactly with the fraction dropped.
+use crate::fast_gaussian_rows::{FgInt, fg_vertical_rows};
+use crate::reciprocal::SumDivider;
+use crate::row_simd::{Finish, RowSimd};
+use crate::stackblur::rows_u16::stack_divider;
+use crate::stackblur::stack_blur_pass::worker_bounds;
 use crate::unsafe_slice::UnsafeSlice;
 
 /// The running sums of one pixel, a 32-bit lane for each channel, for one row
@@ -55,8 +56,8 @@ trait PixelSums: Copy {
     unsafe fn add(a: Self, b: Self) -> Self;
     unsafe fn sub(a: Self, b: Self) -> Self;
     unsafe fn mul_n(a: Self, n: i32) -> Self;
-    /// `a as f32 * scale` with the fraction dropped.
-    unsafe fn trunc_scale(a: Self, scale: f32) -> Self;
+    /// `a / div` rounded down, for the `div` of `scale`.
+    unsafe fn div<const FORM: u8>(a: Self, scale: SumDivider) -> Self;
     /// `4 * ROWS` values.
     unsafe fn read(p: *const i32) -> Self;
     unsafe fn write(p: *mut i32, v: Self);
@@ -76,7 +77,7 @@ trait PixelSums: Copy {
 /// As [PixelSums]; `radius` is at least 1, `width` at least 1, and nothing
 /// else touches the rows meanwhile.
 #[inline(always)]
-unsafe fn blur_row_groups<V: PixelSums, const CN: usize, const VECS: usize>(
+unsafe fn blur_row_groups<V: PixelSums, const CN: usize, const VECS: usize, const FORM: u8>(
     pixels: &UnsafeSlice<u16>,
     stride: usize,
     width: u32,
@@ -87,7 +88,7 @@ unsafe fn blur_row_groups<V: PixelSums, const CN: usize, const VECS: usize>(
 ) -> usize {
     let lanes = 4 * V::ROWS;
     let slot = lanes * VECS;
-    let scale = 1. / ((radius as f32 + 1.) * (radius as f32 + 1.));
+    let (scale, initial) = crate::stackblur::rows_u16::stack_divider(radius);
     let radius = radius as usize;
     let div = 2 * radius + 1;
     assert!(radius >= 1 && width >= 1 && stack.len() >= div * slot);
@@ -95,6 +96,7 @@ unsafe fn blur_row_groups<V: PixelSums, const CN: usize, const VECS: usize>(
     let wm = width as usize - 1;
     let mut y = from;
     unsafe {
+        let bias = V::read([initial; 8].as_ptr());
         while y + V::ROWS * VECS <= to {
             let rows: [[*mut u16; 2]; VECS] = std::array::from_fn(|v| {
                 let first = y + v * V::ROWS;
@@ -124,7 +126,7 @@ unsafe fn blur_row_groups<V: PixelSums, const CN: usize, const VECS: usize>(
                 for i in 0..=radius {
                     V::write(stack.add(i * slot + v * lanes), px);
                 }
-                sums[v] = V::mul_n(px, ((radius + 1) * (radius + 2) / 2) as i32);
+                sums[v] = V::add(bias, V::mul_n(px, ((radius + 1) * (radius + 2) / 2) as i32));
                 sum_out[v] = V::mul_n(px, radius as i32 + 1);
             }
             for i in 1..=radius {
@@ -147,7 +149,7 @@ unsafe fn blur_row_groups<V: PixelSums, const CN: usize, const VECS: usize>(
             macro_rules! write_pixel {
                 ($store:ident) => {
                     for v in 0..VECS {
-                        V::$store::<CN>(at!(v, x_out), V::trunc_scale(sums[v], scale));
+                        V::$store::<CN>(at!(v, x_out), V::div::<FORM>(sums[v], scale));
                     }
                 };
             }
@@ -208,6 +210,7 @@ unsafe fn blur_row_groups<V: PixelSums, const CN: usize, const VECS: usize>(
 ))]
 mod x86 {
     use super::{PixelSums, blur_row_groups};
+    use crate::reciprocal::{FULL, SumDivider};
     use crate::sse::{
         load_u16_s32_fast, load_u16_s32_fast_wide, store_u16_u32, store_u16_u32_wide,
     };
@@ -261,8 +264,8 @@ mod x86 {
         }
 
         #[inline(always)]
-        unsafe fn trunc_scale(a: Self, scale: f32) -> Self {
-            unsafe { _mm_cvttps_epi32(_mm_mul_ps(_mm_cvtepi32_ps(a), _mm_set1_ps(scale))) }
+        unsafe fn div<const FORM: u8>(a: Self, scale: SumDivider) -> Self {
+            unsafe { crate::sse::_mm_div_epi32::<FORM>(a, scale) }
         }
 
         #[inline(always)]
@@ -338,10 +341,8 @@ mod x86 {
         }
 
         #[inline(always)]
-        unsafe fn trunc_scale(a: Self, scale: f32) -> Self {
-            unsafe {
-                _mm256_cvttps_epi32(_mm256_mul_ps(_mm256_cvtepi32_ps(a), _mm256_set1_ps(scale)))
-            }
+        unsafe fn div<const FORM: u8>(a: Self, scale: SumDivider) -> Self {
+            unsafe { crate::avx::_mm256_div_epi32::<FORM>(a, scale) }
         }
 
         #[inline(always)]
@@ -367,9 +368,9 @@ mod x86 {
     ) {
         let mut stack = vec![0i32; (2 * radius as usize + 1) * 8];
         unsafe {
-            let rows = blur_row_groups::<__m128i, CN, 2>;
+            let rows = blur_row_groups::<__m128i, CN, 2, FULL>;
             let from = rows(pixels, stride, width, radius, from, to, &mut stack);
-            let rows = blur_row_groups::<__m128i, CN, 1>;
+            let rows = blur_row_groups::<__m128i, CN, 1, FULL>;
             rows(pixels, stride, width, radius, from, to, &mut stack);
         }
     }
@@ -386,11 +387,11 @@ mod x86 {
     ) {
         let mut stack = vec![0i32; (2 * radius as usize + 1) * 16];
         unsafe {
-            let rows = blur_row_groups::<__m256i, CN, 2>;
+            let rows = blur_row_groups::<__m256i, CN, 2, FULL>;
             let from = rows(pixels, stride, width, radius, from, to, &mut stack);
-            let rows = blur_row_groups::<__m256i, CN, 1>;
+            let rows = blur_row_groups::<__m256i, CN, 1, FULL>;
             let from = rows(pixels, stride, width, radius, from, to, &mut stack);
-            let rows = blur_row_groups::<__m128i, CN, 1>;
+            let rows = blur_row_groups::<__m128i, CN, 1, FULL>;
             rows(pixels, stride, width, radius, from, to, &mut stack);
         }
     }
@@ -400,6 +401,7 @@ mod x86 {
 mod neon {
     use super::{PixelSums, blur_row_groups};
     use crate::neon::{load_u16_s32_fast, load_u16_s32_fast_wide, store_u16x4, store_u16x4_wide};
+    use crate::reciprocal::SumDivider;
     use crate::unsafe_slice::UnsafeSlice;
     use std::arch::aarch64::*;
 
@@ -447,8 +449,8 @@ mod neon {
         }
 
         #[inline(always)]
-        unsafe fn trunc_scale(a: Self, scale: f32) -> Self {
-            unsafe { vcvtq_s32_f32(vmulq_n_f32(vcvtq_f32_s32(a), scale)) }
+        unsafe fn div<const FORM: u8>(a: Self, scale: SumDivider) -> Self {
+            unsafe { crate::neon::vdivq_s32::<FORM>(a, scale) }
         }
 
         #[inline(always)]
@@ -462,7 +464,7 @@ mod neon {
         }
     }
 
-    pub(super) fn horizontal_neon<const CN: usize>(
+    pub(super) fn horizontal_neon<const CN: usize, const FORM: u8>(
         pixels: &UnsafeSlice<u16>,
         stride: usize,
         width: u32,
@@ -472,9 +474,9 @@ mod neon {
     ) {
         let mut stack = vec![0i32; (2 * radius as usize + 1) * 16];
         unsafe {
-            let rows = blur_row_groups::<int32x4_t, CN, 4>;
+            let rows = blur_row_groups::<int32x4_t, CN, 4, FORM>;
             let from = rows(pixels, stride, width, radius, from, to, &mut stack);
-            let rows = blur_row_groups::<int32x4_t, CN, 1>;
+            let rows = blur_row_groups::<int32x4_t, CN, 1, FORM>;
             rows(pixels, stride, width, radius, from, to, &mut stack);
         }
     }
@@ -496,8 +498,7 @@ pub(crate) fn horizontal_u16<const CN: usize>(
     if radius == 0 || width == 0 || !(1..=4).contains(&CN) {
         return false;
     }
-    let from = thread * height as usize / total_threads;
-    let to = (thread + 1) * height as usize / total_threads;
+    let (from, to) = worker_bounds(height, thread, total_threads);
     let stride = stride as usize;
     #[cfg(all(target_arch = "x86_64", feature = "avx"))]
     if std::arch::is_x86_feature_detected!("avx2") {
@@ -511,11 +512,34 @@ pub(crate) fn horizontal_u16<const CN: usize>(
     }
     #[cfg(all(target_arch = "aarch64", feature = "neon"))]
     {
-        neon::horizontal_neon::<CN>(pixels, stride, width, radius, from, to);
+        use crate::reciprocal::{FULL, SHORT, U16_SIGNED_RADIUS, UNSIGNED};
+        let run = if radius < U16_SIGNED_RADIUS && stack_divider(radius).0.has_high {
+            neon::horizontal_neon::<CN, SHORT>
+        } else if radius < U16_SIGNED_RADIUS {
+            neon::horizontal_neon::<CN, FULL>
+        } else {
+            neon::horizontal_neon::<CN, UNSIGNED>
+        };
+        run(pixels, stride, width, radius, from, to);
         true
     }
     #[cfg(not(all(target_arch = "aarch64", feature = "neon")))]
     false
+}
+
+#[derive(Clone, Copy)]
+struct StackScale<const FORM: u8>(SumDivider);
+
+impl<S: RowSimd, const FORM: u8> Finish<S> for StackScale<FORM> {
+    fn with_initial(side: u32) -> (Self, i32) {
+        let (divider, bias) = stack_divider(side - 1);
+        (Self(divider), bias)
+    }
+
+    #[inline(always)]
+    unsafe fn apply(self, v: S::I32) -> S::I32 {
+        unsafe { S::div_i32::<FORM>(v, self.0) }
+    }
 }
 
 /// The vertical pass over the columns of `thread`; as [horizontal_u16].
@@ -528,28 +552,42 @@ pub(crate) fn vertical_u16<const CN: usize>(
     thread: usize,
     total_threads: usize,
 ) -> bool {
-    let from = thread * width as usize / total_threads * CN;
-    let to = (thread + 1) * width as usize / total_threads * CN;
-    // whole blocks with the vectors, what is left of the columns one by one
+    let (from, to) = worker_bounds(width, thread, total_threads);
+    use crate::reciprocal::FULL;
     macro_rules! pass {
-        ($simd:ty) => {{
-            let rows = blur_rows::<u16, RowsU16<$simd>>;
-            let next = rows(pixels, stride as usize, height, radius, from, to);
-            let rows = blur_rows::<u16, ScalarRows<u16, i32>>;
-            rows(pixels, stride as usize, height, radius, next, to);
+        ($simd:ty, $form:ident) => {{
+            fg_vertical_rows::<u16, FgInt<u16, $simd, StackScale<$form>>, CN>(
+                pixels,
+                stride,
+                width,
+                height,
+                radius + 1,
+                from as u32,
+                to as u32,
+                crate::EdgeMode::Clamp,
+            );
             return true;
         }};
     }
     #[cfg(all(target_arch = "x86_64", feature = "avx"))]
     if std::arch::is_x86_feature_detected!("avx2") {
-        pass!(crate::avx::Avx2);
+        pass!(crate::avx::Avx2, FULL);
     }
     #[cfg(all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"))]
     if std::arch::is_x86_feature_detected!("sse4.1") {
-        pass!(crate::sse::Sse41);
+        pass!(crate::sse::Sse41, FULL);
     }
     #[cfg(all(target_arch = "aarch64", feature = "neon"))]
-    pass!(crate::neon::Neon);
+    {
+        use crate::reciprocal::{SHORT, U16_SIGNED_RADIUS, UNSIGNED};
+        if radius < U16_SIGNED_RADIUS && stack_divider(radius).0.has_high {
+            pass!(crate::neon::Neon, SHORT);
+        }
+        if radius < U16_SIGNED_RADIUS {
+            pass!(crate::neon::Neon, FULL);
+        }
+        pass!(crate::neon::Neon, UNSIGNED);
+    }
     #[cfg(not(all(target_arch = "aarch64", feature = "neon")))]
     false
 }
@@ -584,7 +622,7 @@ mod tests {
                 (131, 11),
                 (300, 5),
             ] {
-                for radius in [1u32, 2, 7, 38, 134] {
+                for radius in [1u32, 2, 7, 38, 134, 135, 180, 181, 220, 254, 255] {
                     for pad in [0usize, 3] {
                         let stride = width as usize * cn + pad;
                         let before: Vec<u16> =
@@ -603,13 +641,13 @@ mod tests {
                                             vertical_u16::<$cn>(&slice, s, w, h, radius, 0, 1)
                                         }
                                         (false, false) => {
-                                            HorizontalStackBlurPass::<u16, i32, f32, $cn>::default(
+                                            HorizontalStackBlurPass::<u16, i64, f64, $cn>::default(
                                             )
                                             .pass(&slice, s, w, h, radius, 0, 1);
                                             true
                                         }
                                         (false, true) => {
-                                            VerticalStackBlurPass::<u16, i32, f32, $cn>::default()
+                                            VerticalStackBlurPass::<u16, i64, f64, $cn>::default()
                                                 .pass(&slice, s, w, h, radius, 0, 1);
                                             true
                                         }

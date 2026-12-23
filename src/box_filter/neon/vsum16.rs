@@ -25,6 +25,8 @@
 // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+use crate::box_filter::box_blur::{BoxMean, MEAN_BY_DIVISION, RoundedMean};
+use crate::box_filter::neon::rgba16::{MEAN_BY_Q31, by_q31, mean_u32};
 use std::arch::aarch64::*;
 
 pub(crate) fn neon_ring_vertical_row_summ16(
@@ -33,10 +35,23 @@ pub(crate) fn neon_ring_vertical_row_summ16(
     working_row: &mut [u32],
     radius: u32,
 ) {
+    if by_q31(radius) {
+        ring_row_summ16::<MEAN_BY_Q31>(src, dst, working_row, radius)
+    } else {
+        ring_row_summ16::<MEAN_BY_DIVISION>(src, dst, working_row, radius)
+    }
+}
+
+#[inline(always)]
+fn ring_row_summ16<const FORM: u8>(
+    src: &[&[u16]; 2],
+    dst: &mut [u16],
+    working_row: &mut [u32],
+    radius: u32,
+) {
     let next_row = src[1];
     let previous_row = src[0];
-    let weight = 1. / (radius as f32 * 2. + 1.);
-    let v_weight = unsafe { vdupq_n_f32(weight) };
+    let mean = RoundedMean::new(radius * 2 + 1);
 
     let chunks = previous_row.as_chunks::<16>().0.iter().len();
 
@@ -54,20 +69,10 @@ pub(crate) fn neon_ring_vertical_row_summ16(
             let mut weight2 = vld1q_u32(buffer.get_unchecked(8..).as_ptr());
             let mut weight3 = vld1q_u32(buffer.get_unchecked(12..).as_ptr());
 
-            let w0 = vcvtq_f32_u32(weight0);
-            let w1 = vcvtq_f32_u32(weight1);
-            let w2 = vcvtq_f32_u32(weight2);
-            let w3 = vcvtq_f32_u32(weight3);
-
-            let z0 = vmulq_f32(w0, v_weight);
-            let z1 = vmulq_f32(w1, v_weight);
-            let z2 = vmulq_f32(w2, v_weight);
-            let z3 = vmulq_f32(w3, v_weight);
-
-            let k0 = vcvtaq_u32_f32(z0);
-            let k1 = vcvtaq_u32_f32(z1);
-            let k2 = vcvtaq_u32_f32(z2);
-            let k3 = vcvtaq_u32_f32(z3);
+            let k0 = mean_u32::<FORM>(weight0, mean);
+            let k1 = mean_u32::<FORM>(weight1, mean);
+            let k2 = mean_u32::<FORM>(weight2, mean);
+            let k3 = mean_u32::<FORM>(weight3, mean);
 
             let r0 = vcombine_u16(vqmovn_u32(k0), vqmovn_u32(k1));
             let r1 = vcombine_u16(vqmovn_u32(k2), vqmovn_u32(k3));
@@ -106,7 +111,7 @@ pub(crate) fn neon_ring_vertical_row_summ16(
     {
         let mut weight0 = *buffer;
 
-        *dst = ((weight0 as f32 * weight).round() as u32).min(65535) as u16;
+        *dst = mean.mean(weight0);
 
         weight0 += *src_next as u32;
         weight0 -= *src_previous as u32;

@@ -1,7 +1,7 @@
 use criterion::{criterion_group, criterion_main, Criterion};
 use image::{EncodableLayout, GenericImageView, ImageReader};
 use libblur::{BlurImage, BlurImageMut, BoxBlurParameters, FastBlurChannels, ThreadingPolicy};
-use opencv::core::{find_file, Mat, Point, Size, BORDER_DEFAULT};
+use opencv::core::{find_file, Mat, Point, Size, BORDER_REPLICATE};
 use opencv::imgcodecs::{imread, IMREAD_COLOR};
 
 pub fn criterion_benchmark(c: &mut Criterion) {
@@ -202,7 +202,7 @@ pub fn criterion_benchmark(c: &mut Criterion) {
                 stride,
                 &mut dst_bytes,
                 stride,
-                31,
+                15,
                 dimensions.0 as usize,
                 dimensions.1 as usize,
                 false,
@@ -251,7 +251,7 @@ pub fn criterion_benchmark(c: &mut Criterion) {
                 stride,
                 &mut dst_bytes,
                 stride,
-                31,
+                15,
                 dimensions.0 as usize,
                 dimensions.1 as usize,
                 true,
@@ -283,8 +283,8 @@ pub fn criterion_benchmark(c: &mut Criterion) {
                 -1,
                 Size::new(77, 77),
                 Point::new(-1, -1),
-                false,
-                BORDER_DEFAULT,
+                true,
+                BORDER_REPLICATE,
             )
             .unwrap();
         })
@@ -294,6 +294,7 @@ pub fn criterion_benchmark(c: &mut Criterion) {
         .unwrap()
         .decode()
         .unwrap();
+    let dimensions = img.dimensions();
     let rgb_img = img.to_rgb8();
     let rgb_image = rgb_img.as_bytes();
 
@@ -301,7 +302,7 @@ pub fn criterion_benchmark(c: &mut Criterion) {
         let mut dst_bytes: Vec<u8> = rgb_image.to_vec();
 
         let src_image = BlurImage::borrow(
-            &src_bytes,
+            rgb_image,
             dimensions.0,
             dimensions.1,
             FastBlurChannels::Channels3,
@@ -340,8 +341,8 @@ pub fn criterion_benchmark(c: &mut Criterion) {
                 -1,
                 Size::new(35, 35),
                 Point::new(-1, -1),
-                false,
-                BORDER_DEFAULT,
+                true,
+                BORDER_REPLICATE,
             )
             .unwrap();
         })

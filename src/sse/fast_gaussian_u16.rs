@@ -86,12 +86,10 @@ fn fg_horizontal_pass_sse_u16_impl<const CN: usize, const FMA: bool>(
         let mut buffer = ScratchBuffer::<[SseI32x4; 4], 1024>::new(1024);
         let buffer = buffer.as_mut_slice();
 
-        let initial_sum = ((radius * radius) >> 1) as i32;
+        let (scale, initial_sum) = crate::reciprocal::SumDivider::for_square(radius, 65535);
 
         let radius_64 = radius as i64;
         let width_wide = width as i64;
-
-        let v_weight = _mm_set1_ps(1f32 / (radius as f32 * radius as f32));
 
         let mut yy = start;
 
@@ -118,20 +116,14 @@ fn fg_horizontal_pass_sse_u16_impl<const CN: usize, const FMA: bool>(
                 ($x:expr, $store:ident) => {{
                     let current_px = ($x as u32 * CN as u32) as usize;
 
-                    let ss0 = _mm_cvtepi32_ps(summs0);
-                    let ss1 = _mm_cvtepi32_ps(summs1);
-                    let ss2 = _mm_cvtepi32_ps(summs2);
-                    let ss3 = _mm_cvtepi32_ps(summs3);
-
-                    let r0 = _mm_mul_ps(ss0, v_weight);
-                    let r1 = _mm_mul_ps(ss1, v_weight);
-                    let r2 = _mm_mul_ps(ss2, v_weight);
-                    let r3 = _mm_mul_ps(ss3, v_weight);
-
-                    let prepared_px0 = _mm_cvtps_epi32(r0);
-                    let prepared_px1 = _mm_cvtps_epi32(r1);
-                    let prepared_px2 = _mm_cvtps_epi32(r2);
-                    let prepared_px3 = _mm_cvtps_epi32(r3);
+                    let prepared_px0 =
+                        crate::sse::_mm_div_epi32::<{ crate::reciprocal::FULL }>(summs0, scale);
+                    let prepared_px1 =
+                        crate::sse::_mm_div_epi32::<{ crate::reciprocal::FULL }>(summs1, scale);
+                    let prepared_px2 =
+                        crate::sse::_mm_div_epi32::<{ crate::reciprocal::FULL }>(summs2, scale);
+                    let prepared_px3 =
+                        crate::sse::_mm_div_epi32::<{ crate::reciprocal::FULL }>(summs3, scale);
 
                     $store::<CN>(bytes.get_ptr(current_y0 + current_px), prepared_px0);
                     $store::<CN>(bytes.get_ptr(current_y1 + current_px), prepared_px1);
@@ -271,8 +263,8 @@ fn fg_horizontal_pass_sse_u16_impl<const CN: usize, const FMA: bool>(
                 if x >= 0 {
                     let current_px = (x as u32 * CN as u32) as usize;
 
-                    let pixel_f32 = _mm_mul_ps(_mm_cvtepi32_ps(summs), v_weight);
-                    let pixel_u32 = _mm_cvtps_epi32(pixel_f32);
+                    let pixel_u32 =
+                        crate::sse::_mm_div_epi32::<{ crate::reciprocal::FULL }>(summs, scale);
 
                     let bytes_offset = current_y + current_px;
 

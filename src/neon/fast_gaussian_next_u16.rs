@@ -1,4 +1,4 @@
-// Copyright (c) Radzivon Bartoshyk. All rights reserved.
+// Copyright (c) Radzivon Bartoshyk 04/2026. All rights reserved.
 //
 // Redistribution and use in source and binary forms, with or without modification,
 // are permitted provided that the following conditions are met:
@@ -27,12 +27,142 @@
 
 use crate::EdgeMode;
 use crate::edge_mode::clamp_edge;
-use crate::neon::fast_gaussian::NeonI32x4;
-use crate::neon::{load_u16_s32_fast, store_u16_s32_x4, store_u16x4, vmulq_by_3_s32};
-use crate::neon::{load_u16_s32_fast_wide, store_u16_s32_x4_wide};
+use crate::fast_gaussian_next::{U16_SIGNED_RADIUS, U16_UNSIGNED_RADIUS};
+use crate::fast_gaussian_next_rows::ClampedStart;
+use crate::neon::{load_u8_s32_fast, load_u16_s32_fast, store_u8x8_m4, store_u16x4};
+use crate::reciprocal::{FULL, SHORT, SHORT_UNSHIFTED, SumDivider, UNSIGNED};
 use crate::unsafe_slice::UnsafeSlice;
-use crate::util::ScratchBuffer;
 use std::arch::aarch64::*;
+
+trait Sample: Copy {
+    unsafe fn load<const CN: usize>(p: *const Self) -> int32x4_t;
+    unsafe fn store<const CN: usize>(p: *mut Self, value: uint16x4_t);
+}
+
+impl Sample for u16 {
+    #[inline(always)]
+    unsafe fn load<const CN: usize>(p: *const Self) -> int32x4_t {
+        unsafe { load_u16_s32_fast::<CN>(p) }
+    }
+
+    #[inline(always)]
+    unsafe fn store<const CN: usize>(p: *mut Self, value: uint16x4_t) {
+        unsafe { store_u16x4::<CN>(p, value) }
+    }
+}
+
+impl Sample for u8 {
+    #[inline(always)]
+    unsafe fn load<const CN: usize>(p: *const Self) -> int32x4_t {
+        unsafe { load_u8_s32_fast::<CN>(p) }
+    }
+
+    #[inline(always)]
+    unsafe fn store<const CN: usize>(p: *mut Self, value: uint16x4_t) {
+        unsafe { store_u8x8_m4::<CN>(p, vmovn_u16(vcombine_u16(value, value))) }
+    }
+}
+
+trait Sum: Copy {
+    type Scale: Copy;
+    fn setup(radius: u32) -> (Self::Scale, i32);
+    unsafe fn seed(initial: i32, p: int32x4_t, weight: i32) -> Self;
+    unsafe fn add(&mut self, der: int32x4_t);
+    unsafe fn output(self, scale: Self::Scale) -> uint16x4_t;
+}
+
+#[derive(Clone, Copy)]
+struct Narrow<const FORM: u8>(int32x4_t);
+
+impl<const FORM: u8> Sum for Narrow<FORM> {
+    type Scale = SumDivider;
+    fn setup(radius: u32) -> (Self::Scale, i32) {
+        SumDivider::for_cube(radius, 65535)
+    }
+
+    #[inline(always)]
+    unsafe fn seed(initial: i32, p: int32x4_t, weight: i32) -> Self {
+        unsafe { Self(vmlaq_n_s32(vdupq_n_s32(initial), p, weight)) }
+    }
+
+    #[inline(always)]
+    unsafe fn add(&mut self, der: int32x4_t) {
+        unsafe { self.0 = vaddq_s32(self.0, der) }
+    }
+
+    #[inline(always)]
+    unsafe fn output(self, scale: Self::Scale) -> uint16x4_t {
+        unsafe { vqmovun_s32(crate::neon::vdivq_s32::<FORM>(self.0, scale)) }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Wide {
+    lo: int64x2_t,
+    hi: int64x2_t,
+}
+
+impl Sum for Wide {
+    type Scale = f64;
+    fn setup(radius: u32) -> (Self::Scale, i32) {
+        (1. / (radius * radius * radius) as f64, 0)
+    }
+
+    #[inline(always)]
+    unsafe fn seed(_: i32, p: int32x4_t, weight: i32) -> Self {
+        unsafe {
+            Self {
+                lo: vmull_n_s32(vget_low_s32(p), weight),
+                hi: vmull_high_n_s32(p, weight),
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn add(&mut self, der: int32x4_t) {
+        unsafe {
+            self.lo = vaddw_s32(self.lo, vget_low_s32(der));
+            self.hi = vaddw_high_s32(self.hi, der);
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn output(self, scale: f64) -> uint16x4_t {
+        unsafe {
+            // A quarter unit in the numerator puts exact halves above
+            // the rounding boundary, and all other values stay on their
+            // original side by at least 0.25/r³, well beyond f64 error.
+            let bias = vdupq_n_f64(0.25 * scale);
+            let lo = vcvtaq_u64_f64(vfmaq_n_f64(bias, vcvtq_f64_s64(self.lo), scale));
+            let hi = vcvtaq_u64_f64(vfmaq_n_f64(bias, vcvtq_f64_s64(self.hi), scale));
+            vmovn_u32(vuzp1q_u32(
+                vreinterpretq_u32_u64(lo),
+                vreinterpretq_u32_u64(hi),
+            ))
+        }
+    }
+}
+
+// The derivative is a difference of two double-box sums. Its magnitude
+// is bounded by max_sample * r², below 2^31 for both u16 at 152 and u8
+// at 280. Only the final sum needs wider lanes at large radii.
+#[derive(Clone, Copy)]
+struct State<S: Sum> {
+    dif: int32x4_t,
+    der: int32x4_t,
+    sum: S,
+}
+
+impl<S: Sum> State<S> {
+    #[inline(always)]
+    unsafe fn advance(&mut self, change: int32x4_t) {
+        unsafe {
+            self.dif = vaddq_s32(self.dif, change);
+            self.der = vaddq_s32(self.der, self.dif);
+            self.sum.add(self.der);
+        }
+    }
+}
 
 pub(crate) fn fgn_horizontal_pass_neon_u16<const CN: usize>(
     bytes: &UnsafeSlice<u16>,
@@ -44,296 +174,183 @@ pub(crate) fn fgn_horizontal_pass_neon_u16<const CN: usize>(
     end: u32,
     edge_mode: EdgeMode,
 ) {
+    debug_assert!((2..=152).contains(&radius));
+    let run = if radius > U16_UNSIGNED_RADIUS {
+        horizontal::<u16, Wide, CN>
+    } else if radius > U16_SIGNED_RADIUS {
+        horizontal::<u16, Narrow<UNSIGNED>, CN>
+    } else {
+        let by = SumDivider::for_cube(radius, 65535).0;
+        if by.has_high && by.high_shift == 0 {
+            horizontal::<u16, Narrow<SHORT_UNSHIFTED>, CN>
+        } else if by.has_high {
+            horizontal::<u16, Narrow<SHORT>, CN>
+        } else {
+            horizontal::<u16, Narrow<FULL>, CN>
+        }
+    };
+    run(
+        bytes,
+        stride,
+        width,
+        radius,
+        start,
+        height.min(end),
+        edge_mode,
+    );
+}
+
+pub(crate) fn fgn_horizontal_pass_neon_u8_large_r<const CN: usize>(
+    bytes: &UnsafeSlice<u8>,
+    stride: u32,
+    width: u32,
+    height: u32,
+    radius: u32,
+    start: u32,
+    end: u32,
+    edge_mode: EdgeMode,
+) {
+    debug_assert!((2..=280).contains(&radius));
+    horizontal::<u8, Wide, CN>(
+        bytes,
+        stride,
+        width,
+        radius,
+        start,
+        height.min(end),
+        edge_mode,
+    );
+}
+
+fn horizontal<T: Sample, S: Sum, const CN: usize>(
+    bytes: &UnsafeSlice<T>,
+    stride: u32,
+    width: u32,
+    radius: u32,
+    start: u32,
+    end: u32,
+    mode: EdgeMode,
+) {
+    if start >= end || width == 0 {
+        return;
+    }
+    const GROUP: usize = 4;
+    let from = start as usize;
+    let to = end as usize;
+    let mid = from + (to - from) / GROUP * GROUP;
+    // SAFETY: the group and remainder each own their complete rows.
     unsafe {
-        let mut buffer = ScratchBuffer::<[NeonI32x4; 4], 1024>::new(1024);
-        let buffer = buffer.as_mut_slice();
+        groups::<T, S, CN, GROUP>(bytes, stride, width, radius, from, mid, mode);
+        groups::<T, S, CN, 1>(bytes, stride, width, radius, mid, to, mode);
+    }
+}
 
-        let width_wide = width as i64;
-
-        let radius_64 = radius as i64;
-        let weight = 1.0f32 / ((radius as f32) * (radius as f32) * (radius as f32));
-        let v_weight = vdupq_n_f32(weight);
-
-        let mut yy = start;
-
-        while yy + 4 <= height.min(end) {
-            let mut diffs0 = vdupq_n_s32(0);
-            let mut diffs1 = vdupq_n_s32(0);
-            let mut diffs2 = vdupq_n_s32(0);
-            let mut diffs3 = vdupq_n_s32(0);
-
-            let mut ders0 = vdupq_n_s32(0);
-            let mut ders1 = vdupq_n_s32(0);
-            let mut ders2 = vdupq_n_s32(0);
-            let mut ders3 = vdupq_n_s32(0);
-
-            let mut summs0 = vdupq_n_s32(0);
-            let mut summs1 = vdupq_n_s32(0);
-            let mut summs2 = vdupq_n_s32(0);
-            let mut summs3 = vdupq_n_s32(0);
-
-            let current_y0 = ((yy as i64) * (stride as i64)) as usize;
-            let current_y1 = ((yy as i64 + 1) * (stride as i64)) as usize;
-            let current_y2 = ((yy as i64 + 2) * (stride as i64)) as usize;
-            let current_y3 = ((yy as i64 + 3) * (stride as i64)) as usize;
-
-            // Writes output pixel `$x` of each row with `$store` and takes it out of
-            // the window.
-            macro_rules! emit {
-                ($x:expr, $store:ident) => {{
-                    let current_px = $x as usize * CN;
-
-                    let c0 = vcvtq_f32_s32(summs0);
-                    let c1 = vcvtq_f32_s32(summs1);
-                    let c2 = vcvtq_f32_s32(summs2);
-                    let c3 = vcvtq_f32_s32(summs3);
-
-                    let p0 = vmulq_f32(c0, v_weight);
-                    let p1 = vmulq_f32(c1, v_weight);
-                    let p2 = vmulq_f32(c2, v_weight);
-                    let p3 = vmulq_f32(c3, v_weight);
-
-                    let prepared_px0 = vcvtaq_s32_f32(p0);
-                    let prepared_px1 = vcvtaq_s32_f32(p1);
-                    let prepared_px2 = vcvtaq_s32_f32(p2);
-                    let prepared_px3 = vcvtaq_s32_f32(p3);
-
-                    let dst_ptr0 = bytes.get_ptr(current_y0 + current_px);
-                    let dst_ptr1 = bytes.get_ptr(current_y1 + current_px);
-                    let dst_ptr2 = bytes.get_ptr(current_y2 + current_px);
-                    let dst_ptr3 = bytes.get_ptr(current_y3 + current_px);
-
-                    $store::<CN>(
-                        (dst_ptr0, dst_ptr1, dst_ptr2, dst_ptr3),
-                        int32x4x4_t(prepared_px0, prepared_px1, prepared_px2, prepared_px3),
-                    );
-
-                    let d_arr_index_1 = (($x + radius_64) & 1023) as usize;
-                    let d_arr_index_2 = (($x - radius_64) & 1023) as usize;
-                    let d_arr_index = ($x & 1023) as usize;
-
-                    let da_b = buffer.get_unchecked(d_arr_index);
-                    let da_b1 = buffer.get_unchecked(d_arr_index_1);
-                    let da_b2 = buffer.get_unchecked(d_arr_index_2);
-
-                    let stored0 = vld1q_s32(da_b.as_ptr().cast());
-                    let stored1 = vld1q_s32(da_b[1..].as_ptr().cast());
-                    let stored2 = vld1q_s32(da_b[2..].as_ptr().cast());
-                    let stored3 = vld1q_s32(da_b[3..].as_ptr().cast());
-
-                    let stored_10 = vld1q_s32(da_b1.as_ptr().cast());
-                    let stored_11 = vld1q_s32(da_b1[1..].as_ptr().cast());
-                    let stored_12 = vld1q_s32(da_b1[2..].as_ptr().cast());
-                    let stored_13 = vld1q_s32(da_b1[3..].as_ptr().cast());
-
-                    let j0 = vsubq_s32(stored0, stored_10);
-                    let j1 = vsubq_s32(stored1, stored_11);
-                    let j2 = vsubq_s32(stored2, stored_12);
-                    let j3 = vsubq_s32(stored3, stored_13);
-
-                    let stored_20 = vld1q_s32(da_b2.as_ptr().cast());
-                    let stored_21 = vld1q_s32(da_b2[1..].as_ptr().cast());
-                    let stored_22 = vld1q_s32(da_b2[2..].as_ptr().cast());
-                    let stored_23 = vld1q_s32(da_b2[3..].as_ptr().cast());
-
-                    let k0 = vmulq_by_3_s32(j0);
-                    let k1 = vmulq_by_3_s32(j1);
-                    let k2 = vmulq_by_3_s32(j2);
-                    let k3 = vmulq_by_3_s32(j3);
-
-                    let new_diff0 = vsubq_s32(k0, stored_20);
-                    let new_diff1 = vsubq_s32(k1, stored_21);
-                    let new_diff2 = vsubq_s32(k2, stored_22);
-                    let new_diff3 = vsubq_s32(k3, stored_23);
-
-                    diffs0 = vaddq_s32(diffs0, new_diff0);
-                    diffs1 = vaddq_s32(diffs1, new_diff1);
-                    diffs2 = vaddq_s32(diffs2, new_diff2);
-                    diffs3 = vaddq_s32(diffs3, new_diff3);
-                }};
+/// The ring starts at the first entering sample, 3r steps before output
+/// zero. Its three taps are r, 2r and 3r steps behind the entering sample.
+#[target_feature(enable = "neon")]
+unsafe fn groups<T: Sample, S: Sum, const CN: usize, const ROWS: usize>(
+    bytes: &UnsafeSlice<T>,
+    stride: u32,
+    width: u32,
+    radius: u32,
+    from: usize,
+    to: usize,
+    mode: EdgeMode,
+) {
+    if from == to {
+        return;
+    }
+    let (r, w) = (radius as usize, width as usize);
+    let ahead = 3 * r / 2;
+    let slots = (3 * r).next_power_of_two();
+    let mask = slots - 1;
+    let (scale, initial) = S::setup(radius);
+    let clamped = ClampedStart::new(r as i64, mode);
+    let zero = vdupq_n_s32(0);
+    // Small rings fit on the worker stack. Keep them private even if
+    // adjacent heap allocations would share a cache line across workers.
+    let mut local = [[zero; ROWS]; 128];
+    let mut allocated;
+    let ring = if slots <= local.len() {
+        &mut local[..slots]
+    } else {
+        allocated = vec![[zero; ROWS]; slots];
+        &mut allocated[..]
+    };
+    unsafe {
+        for y in (from..to).step_by(ROWS) {
+            let rows: [*mut T; ROWS] =
+                std::array::from_fn(|k| bytes.get_ptr((y + k) * stride as usize));
+            let mut state = [State {
+                dif: zero,
+                der: zero,
+                sum: S::seed(initial, zero, 0),
+            }; ROWS];
+            let mut begin = 0;
+            if let Some(seed) = clamped {
+                let first: [int32x4_t; ROWS] = rows.map(|p| T::load::<CN>(p));
+                ring[..seed.steps].fill(first);
+                begin = seed.steps;
+                for k in 0..ROWS {
+                    let p = first[k];
+                    state[k] = State {
+                        dif: vmulq_n_s32(p, seed.dif),
+                        der: vmulq_n_s32(p, seed.der),
+                        sum: S::seed(initial, p, seed.sum),
+                    };
+                }
             }
-
-            // Brings pixel `$px` of each row into the window at step `$x`, read with
-            // `$load`.
-            macro_rules! enter {
-                ($x:expr, $px:expr, $load:ident) => {{
-                    let next_row_px = $px * CN;
-                    let s_ptr0 = bytes.get_ptr(current_y0 + next_row_px);
-                    let s_ptr1 = bytes.get_ptr(current_y1 + next_row_px);
-                    let s_ptr2 = bytes.get_ptr(current_y2 + next_row_px);
-                    let s_ptr3 = bytes.get_ptr(current_y3 + next_row_px);
-
-                    let pixel_color0 = $load::<CN>(s_ptr0);
-                    let pixel_color1 = $load::<CN>(s_ptr1);
-                    let pixel_color2 = $load::<CN>(s_ptr2);
-                    let pixel_color3 = $load::<CN>(s_ptr3);
-
-                    let arr_index = (($x + 2 * radius_64) & 1023) as usize;
-                    let da_b = buffer.get_unchecked_mut(arr_index);
-
-                    diffs0 = vaddq_s32(diffs0, pixel_color0);
-                    diffs1 = vaddq_s32(diffs1, pixel_color1);
-                    diffs2 = vaddq_s32(diffs2, pixel_color2);
-                    diffs3 = vaddq_s32(diffs3, pixel_color3);
-
-                    vst1q_s32(da_b.as_mut_ptr().cast(), pixel_color0);
-                    vst1q_s32(da_b[1..].as_mut_ptr().cast(), pixel_color1);
-                    vst1q_s32(da_b[2..].as_mut_ptr().cast(), pixel_color2);
-                    vst1q_s32(da_b[3..].as_mut_ptr().cast(), pixel_color3);
-
-                    ders0 = vaddq_s32(ders0, diffs0);
-                    ders1 = vaddq_s32(ders1, diffs1);
-                    ders2 = vaddq_s32(ders2, diffs2);
-                    ders3 = vaddq_s32(ders3, diffs3);
-
-                    summs0 = vaddq_s32(summs0, ders0);
-                    summs1 = vaddq_s32(summs1, ders1);
-                    summs2 = vaddq_s32(summs2, ders2);
-                    summs3 = vaddq_s32(summs3, ders3);
-                }};
+            for i in begin..3 * r {
+                let index = clamp_edge!(mode, (i + ahead) as i64 - 3 * r as i64, 0, w as i64);
+                for k in 0..ROWS {
+                    let p = T::load::<CN>(rows[k].add(index * CN));
+                    let mut change = p;
+                    if i >= r {
+                        let a = ring.get_unchecked(i - r)[k];
+                        let c = if i >= 2 * r {
+                            ring.get_unchecked(i - 2 * r)[k]
+                        } else {
+                            zero
+                        };
+                        change = vmlaq_n_s32(p, vsubq_s32(c, a), 3);
+                    }
+                    state[k].advance(change);
+                    ring.get_unchecked_mut(i)[k] = p;
+                }
             }
-
-            // Brings in the pixel the edge mode picks for step `$x`: read wide unless
-            // it is the last pixel of its row.
-            macro_rules! enter_at_edge {
-                ($x:expr) => {{
-                    let next_row_x = clamp_edge!(edge_mode, $x + 3 * radius_64 / 2, 0, width_wide);
-                    if next_row_x < (width_wide - 1) as usize {
-                        enter!($x, next_row_x, load_u16_s32_fast_wide);
-                    } else {
-                        enter!($x, next_row_x, load_u16_s32_fast);
+            macro_rules! step {
+                ($x:expr, $index:expr, $wide:expr) => {{
+                    let x = $x;
+                    let index = $index;
+                    for k in 0..ROWS {
+                        let dst = rows[k].add(x * CN);
+                        let src = rows[k].add(index * CN);
+                        let output = state[k].sum.output(scale);
+                        let p = if $wide && CN == 3 {
+                            T::store::<4>(dst, output);
+                            T::load::<4>(src)
+                        } else {
+                            T::store::<CN>(dst, output);
+                            T::load::<CN>(src)
+                        };
+                        let behind = ring.get_unchecked(x & mask)[k];
+                        let center = ring.get_unchecked((x + r) & mask)[k];
+                        let front = ring.get_unchecked((x + 2 * r) & mask)[k];
+                        let change = vmlaq_n_s32(vsubq_s32(p, behind), vsubq_s32(center, front), 3);
+                        state[k].advance(change);
+                        ring.get_unchecked_mut((x + 3 * r) & mask)[k] = p;
                     }
                 }};
             }
 
-            // the window fills up: nothing is written yet
-            for x in (0 - 3 * radius_64)..0 {
-                if x + radius_64 >= 0 {
-                    let arr_index = (x & 1023) as usize;
-                    let arr_index_1 = ((x + radius_64) & 1023) as usize;
-                    let da_b = buffer.get_unchecked(arr_index);
-                    let da_b1 = buffer.get_unchecked(arr_index_1);
-
-                    let stored0 = vld1q_s32(da_b.as_ptr().cast());
-                    let stored1 = vld1q_s32(da_b[1..].as_ptr().cast());
-                    let stored2 = vld1q_s32(da_b[2..].as_ptr().cast());
-                    let stored3 = vld1q_s32(da_b[3..].as_ptr().cast());
-
-                    let stored_10 = vld1q_s32(da_b1.as_ptr().cast());
-                    let stored_11 = vld1q_s32(da_b1[1..].as_ptr().cast());
-                    let stored_12 = vld1q_s32(da_b1[2..].as_ptr().cast());
-                    let stored_13 = vld1q_s32(da_b1[3..].as_ptr().cast());
-
-                    diffs0 = vmlaq_n_s32(diffs0, vsubq_s32(stored0, stored_10), 3);
-                    diffs1 = vmlaq_n_s32(diffs1, vsubq_s32(stored1, stored_11), 3);
-                    diffs2 = vmlaq_n_s32(diffs2, vsubq_s32(stored2, stored_12), 3);
-                    diffs3 = vmlaq_n_s32(diffs3, vsubq_s32(stored3, stored_13), 3);
-                } else if x + 2 * radius_64 >= 0 {
-                    let arr_index = ((x + radius_64) & 1023) as usize;
-                    let da_b = buffer.get_unchecked(arr_index);
-
-                    let stored0 = vld1q_s32(da_b.as_ptr().cast());
-                    let stored1 = vld1q_s32(da_b[1..].as_ptr().cast());
-                    let stored2 = vld1q_s32(da_b[2..].as_ptr().cast());
-                    let stored3 = vld1q_s32(da_b[3..].as_ptr().cast());
-
-                    diffs0 = vmlaq_n_s32(diffs0, stored0, -3);
-                    diffs1 = vmlaq_n_s32(diffs1, stored1, -3);
-                    diffs2 = vmlaq_n_s32(diffs2, stored2, -3);
-                    diffs3 = vmlaq_n_s32(diffs3, stored3, -3);
-                }
-                enter_at_edge!(x);
-            }
-
-            // The pixel coming in lies inside the row and is not its last one, so no
-            // edge mode is involved and a 3 channel pixel is read and written as 4
-            // values: the 4th one read is ignored, and the 4th one written is the next
-            // pixel's first, which is written next. It must not be the value read in
-            // the same step, so the pixel coming in has to be at least 2 ahead.
-            let ahead = 3 * radius_64 / 2;
-            let inner = if ahead >= 2 {
-                (width_wide - 1 - ahead).max(0)
-            } else {
-                0
-            };
+            // A wide RGB store also touches the next pixel's first sample.
+            // It has already entered the ring, and the new input lies ahead.
+            let inner = w.saturating_sub(ahead + 1);
             for x in 0..inner {
-                emit!(x, store_u16_s32_x4_wide);
-                enter!(x, (x + ahead) as usize, load_u16_s32_fast_wide);
+                step!(x, x + ahead, true);
             }
-
-            // the window has reached the row's end
-            for x in inner..(width as i64) {
-                emit!(x, store_u16_s32_x4);
-                enter_at_edge!(x);
-            }
-            yy += 4;
-        }
-
-        for y in yy..height.min(end) {
-            let mut diffs: int32x4_t = vdupq_n_s32(0);
-            let mut ders: int32x4_t = vdupq_n_s32(0);
-            let mut summs: int32x4_t = vdupq_n_s32(0);
-
-            let current_y = ((y as i64) * (stride as i64)) as usize;
-
-            for x in (0 - 3 * radius_64)..(width as i64) {
-                if x >= 0 {
-                    let current_px = x as usize * CN;
-
-                    let prepared_px_s32 = vcvtaq_s32_f32(vmulq_f32(vcvtq_f32_s32(summs), v_weight));
-                    let prepared_u16 = vqmovun_s32(prepared_px_s32);
-
-                    let bytes_offset = current_y + current_px;
-
-                    store_u16x4::<CN>(bytes.get_ptr(bytes_offset), prepared_u16);
-
-                    let d_arr_index_1 = ((x + radius_64) & 1023) as usize;
-                    let d_arr_index_2 = ((x - radius_64) & 1023) as usize;
-                    let d_arr_index = (x & 1023) as usize;
-
-                    let buf_ptr = buffer.get_unchecked(d_arr_index);
-                    let stored = vld1q_s32(buf_ptr.as_ptr().cast());
-
-                    let buf_ptr_1 = buffer.get_unchecked(d_arr_index_1);
-                    let stored_1 = vld1q_s32(buf_ptr_1.as_ptr().cast());
-
-                    let buf_ptr_2 = buffer.get_unchecked(d_arr_index_2);
-                    let stored_2 = vld1q_s32(buf_ptr_2.as_ptr().cast());
-
-                    let new_diff = vsubq_s32(vmulq_by_3_s32(vsubq_s32(stored, stored_1)), stored_2);
-                    diffs = vaddq_s32(diffs, new_diff);
-                } else if x + radius_64 >= 0 {
-                    let arr_index = (x & 1023) as usize;
-                    let arr_index_1 = ((x + radius_64) & 1023) as usize;
-                    let buf_ptr = buffer.get_unchecked(arr_index);
-                    let stored = vld1q_s32(buf_ptr.as_ptr().cast());
-
-                    let buf_ptr_1 = buffer.get_unchecked(arr_index_1);
-                    let stored_1 = vld1q_s32(buf_ptr_1.as_ptr().cast());
-
-                    diffs = vmlaq_n_s32(diffs, vsubq_s32(stored, stored_1), 3);
-                } else if x + 2 * radius_64 >= 0 {
-                    let arr_index = ((x + radius_64) & 1023) as usize;
-                    let buf_ptr = buffer.get_unchecked(arr_index);
-                    let stored = vld1q_s32(buf_ptr.as_ptr().cast());
-                    diffs = vmlaq_n_s32(diffs, stored, -3);
-                }
-
-                let next_row_y = (y as usize) * (stride as usize);
-                let next_row_x = clamp_edge!(edge_mode, x + 3 * radius_64 / 2, 0, width_wide);
-                let next_row_px = next_row_x * CN;
-
-                let s_ptr = bytes.get_ptr(next_row_y + next_row_px);
-
-                let pixel_color = load_u16_s32_fast::<CN>(s_ptr);
-
-                let arr_index = ((x + 2 * radius_64) & 1023) as usize;
-                let buf_ptr = buffer.get_unchecked_mut(arr_index);
-
-                diffs = vaddq_s32(diffs, pixel_color);
-                ders = vaddq_s32(ders, diffs);
-                summs = vaddq_s32(summs, ders);
-                vst1q_s32(buf_ptr.as_mut_ptr().cast(), pixel_color);
+            for x in inner..w {
+                step!(x, clamp_edge!(mode, (x + ahead) as i64, 0, w as i64), false);
             }
         }
     }

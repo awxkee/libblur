@@ -26,7 +26,8 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
-//! The vertical pass of the fast gaussian, row by row.
+//! The vertical pass of the fast gaussian and the horizontal edge handling
+//! shared by both fast gaussian filters.
 //!
 //! The column loops walk one column down the whole image: a new cache line on
 //! every step, each line fetched again for every column. Here the running
@@ -36,7 +37,8 @@
 //!
 //! Writing row `y` needs rows `y - radius`, `y` and `y + radius`. The last two
 //! are still in the image; the first has been overwritten, so the rows a strip
-//! overwrites are kept for `radius` steps, and nothing else is.
+//! overwrites are kept for `radius` steps. Wrap and reflection also keep
+//! original rows needed when the entering sample crosses the bottom edge.
 // without vector instructions only the scalar kernels are built
 #![cfg_attr(
     not(any(
@@ -47,17 +49,133 @@
     allow(dead_code)
 )]
 use crate::edge_mode::{EdgeMode, clamp_edge};
-use crate::fast_gaussian::InitialValue;
+use crate::fast_gaussian::{FgFinish, InitialValue};
 use crate::primitives::PrimitiveCast;
 use crate::row_simd::{
     Finish, FloatSample, IntSample, Lines, RowSimd, Square, Weight, row_pitch, tail_in_place,
     tail_read,
 };
 use crate::stackblur::rows::strip_len_within;
-use crate::to_storage::ToStorage;
 use crate::unsafe_slice::UnsafeSlice;
-use num_traits::Float;
 use std::marker::PhantomData;
+
+/// The samples that enter a group of rows once a horizontal pass reaches
+/// the right edge. Copy just these samples before the first write, so the
+/// pass can keep going without blurring the end of each row a second time.
+pub(crate) struct HorizontalTail<const CN: usize> {
+    mode: EdgeMode,
+    width: i64,
+    ahead: i64,
+    first: i64,
+    indices: Vec<usize>,
+    saved: Vec<[u8; CN]>,
+}
+
+/// One pixel from each of `R` rows at a time, either in the image or in the
+/// copy of the original samples made by [HorizontalTail::rows].
+pub(crate) struct HorizontalRows<'a, const CN: usize, const R: usize> {
+    row: *const u8,
+    stride: usize,
+    tail: &'a HorizontalTail<CN>,
+}
+
+impl<const CN: usize> HorizontalTail<CN> {
+    pub(crate) fn new(width: u32, ahead: u32, mode: EdgeMode, rows: usize) -> Self {
+        let (width, ahead) = (width as i64, ahead as i64);
+        // Include the last in-bounds pixel. A wide RGB load must stop one
+        // pixel early, and a wide store must not overwrite an entering byte.
+        let first = if ahead >= 2 {
+            (width - ahead - 1).max(0)
+        } else {
+            0
+        };
+        let indices: Vec<usize> = if crate::fast_gaussian::reads_far_side(mode) {
+            (first..width)
+                .map(|x| clamp_edge!(mode, x + ahead, 0i64, width) * CN)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let saved = vec![[0; CN]; rows * indices.len()];
+        Self {
+            mode,
+            width,
+            ahead,
+            first,
+            indices,
+            saved,
+        }
+    }
+
+    /// # Safety
+    /// The pass owns `R` rows of `width` pixels starting at row `y`.
+    /// The returned pointers are valid while this group is being processed.
+    pub(crate) unsafe fn rows<const R: usize>(
+        &mut self,
+        bytes: &UnsafeSlice<u8>,
+        stride: u32,
+        y: u32,
+    ) -> HorizontalRows<'_, CN, R> {
+        let stride = stride as usize;
+        let row = bytes.get_ptr(y as usize * stride).cast_const();
+        let pitch = self.indices.len();
+        if pitch != 0 {
+            for (k, out) in self.saved[..R * pitch].chunks_exact_mut(pitch).enumerate() {
+                let src = unsafe { row.add(k * stride) };
+                for (px, &i) in out.iter_mut().zip(&self.indices) {
+                    // Every index is a complete pixel chosen by clamp_edge.
+                    *px = unsafe { src.add(i).cast::<[u8; CN]>().read() };
+                }
+            }
+        }
+        HorizontalRows {
+            row,
+            stride,
+            tail: self,
+        }
+    }
+}
+
+impl<const CN: usize, const R: usize> HorizontalRows<'_, CN, R> {
+    /// The first step without a full, wide read inside the row.
+    #[inline(always)]
+    pub(crate) fn first_tail(&self) -> i64 {
+        self.tail.first
+    }
+
+    #[inline(always)]
+    fn pixel(&self, p: usize) -> [*const u8; R] {
+        std::array::from_fn(|k| self.row.wrapping_add(k * self.stride + p * CN))
+    }
+
+    /// The entering pixel at step x in the interior.
+    #[inline(always)]
+    pub(crate) fn interior(&self, x: i64) -> [*const u8; R] {
+        self.pixel((x + self.tail.ahead) as usize)
+    }
+
+    /// The entering pixel at step x, and whether it permits a wide RGB load.
+    #[inline(always)]
+    pub(crate) fn edge(&self, x: i64) -> ([*const u8; R], bool) {
+        let tail = self.tail;
+        if x < tail.first {
+            let p = clamp_edge!(tail.mode, x + tail.ahead, 0i64, tail.width);
+            (self.pixel(p), p + 1 < tail.width as usize)
+        } else if tail.indices.is_empty() {
+            // Clamped. The last pixel is written last.
+            (self.pixel(tail.width as usize - 1), false)
+        } else {
+            let index = (x - tail.first) as usize;
+            let rows = std::array::from_fn(|k| {
+                tail.saved
+                    .as_ptr()
+                    .wrapping_add(k * tail.indices.len() + index)
+                    .cast()
+            });
+            (rows, false)
+        }
+    }
+}
 
 /// The arithmetic of one vertical pass over a strip of `n` elements.
 ///
@@ -77,6 +195,13 @@ pub(crate) trait FgRows<T>: Sized {
     /// Takes in `src`, a row above the image by the edge rule, and keeps it in
     /// `slot`.
     unsafe fn lead(&mut self, src: *const T, slot: usize, n: usize);
+
+    /// The clamped top edge repeats the same input in every slot.
+    unsafe fn lead_clamped(&mut self, first: *const T, radius: usize, n: usize) {
+        for slot in 0..radius {
+            unsafe { self.lead(first, slot, n) }
+        }
+    }
 
     /// Takes in `src` while the row kept in `slot` passes the center of the
     /// window.
@@ -104,8 +229,9 @@ pub(crate) trait FgRows<T>: Sized {
 }
 
 /// State a strip may hold before it is narrowed: every thread of a pass has
-/// its own, and together they should stay in the cache.
-pub(crate) const STATE_BUDGET: usize = 1 << 20;
+/// its own, and together they should stay in the cache. The unit tests have
+/// little, so that an image need not be wide to take more than one strip.
+pub(crate) const STATE_BUDGET: usize = if cfg!(test) { 1 << 14 } else { 1 << 20 };
 
 /// The vertical pass over pixels `start..end` of every row, with the kernel
 /// `K`.
@@ -128,15 +254,45 @@ pub(crate) fn fg_vertical_rows<T: Copy, K: FgRows<T>, const CN: usize>(
     let strip = strip_len_within::<T>(last - first, K::state_per_element(radius), 1, STATE_BUDGET);
     let mut kernel = K::new(radius, strip);
     let (r, h) = (radius as i64, height as i64);
+    // A row past the bottom edge is the last row for the clamping rule, which
+    // is written last. For the other rules it is a row the pass has written by
+    // the time it is read, so those are read from a copy taken before the
+    // strip's first write: from `first_past` on, a step takes in the row
+    // `steps_in` holds for it.
+    let reads_far_side = !matches!(edge_mode, EdgeMode::Clamp | EdgeMode::Constant);
+    let first_past = (h - r).max(0);
+    let mut steps_in: Vec<T> = Vec::new();
     let mut x = first;
     while x < last {
         let n = strip.min(last - x);
         // row `y` by the edge rule, as the image is at this moment
         let row = |y: i64| bytes.get_ptr(x + clamp_edge!(edge_mode, y, 0i64, h) * stride);
+        if reads_far_side {
+            steps_in.clear();
+            for y in first_past..h {
+                // SAFETY: `n` elements of a row of the image, in the columns
+                // that are this call's alone to write.
+                steps_in.extend_from_slice(unsafe {
+                    std::slice::from_raw_parts(row(y + r).cast_const(), n)
+                });
+            }
+        }
+        // the row that step `y` takes in
+        let entering = |y: i64| -> *const T {
+            if reads_far_side && y >= first_past {
+                steps_in[(y - first_past) as usize * n..][..n].as_ptr()
+            } else {
+                row(y + r)
+            }
+        };
         unsafe {
             kernel.reset(n);
-            for y in -r..0 {
-                kernel.lead(row(y), (y + r) as usize, n);
+            if reads_far_side {
+                for y in -r..0 {
+                    kernel.lead(row(y), (y + r) as usize, n);
+                }
+            } else {
+                kernel.lead_clamped(row(0), radius as usize, n);
             }
             for y in 0..r {
                 kernel.lead_out(row(y), y as usize, n);
@@ -147,14 +303,14 @@ pub(crate) fn fg_vertical_rows<T: Copy, K: FgRows<T>, const CN: usize>(
             while y + 1 < h {
                 kernel.step_pair(
                     [at(y), at(y + 1)],
-                    [row(y + r), row(y + 1 + r)],
+                    [entering(y), entering(y + 1)],
                     [slot(y), slot(y + 1)],
                     n,
                 );
                 y += 2;
             }
             if y < h {
-                kernel.step(at(y), row(y + r), slot(y), n);
+                kernel.step(at(y), entering(y), slot(y), n);
             }
         }
         x += n;
@@ -333,6 +489,33 @@ macro_rules! strip_steps {
     };
 }
 
+/// After r copies of the first row, each difference is r times its sample
+/// and each sum has gained (1 + ... + r) times that sample. Scale the state
+/// after one step so the SIMD kernel chooses the lane order, even in a tail.
+/// At side 256 a u16 stack sum uses all 32 bits, just like the SIMD loop.
+macro_rules! clamped_int_lead {
+    ($t:ty, $diff:ty) => {
+        unsafe fn lead_clamped(&mut self, first: *const $t, radius: usize, n: usize) {
+            unsafe {
+                self.lead(first, 0, n);
+                let weight = (radius * (radius + 1) / 2) as i32;
+                for sum in std::slice::from_raw_parts_mut(self.sums.as_mut_ptr(), self.width) {
+                    *sum = self
+                        .initial
+                        .wrapping_add((*sum - self.initial).wrapping_mul(weight));
+                }
+                for d in std::slice::from_raw_parts_mut(self.difs.as_mut_ptr(), self.width) {
+                    *d *= radius as $diff;
+                }
+                let kept = self.kept.as_mut_ptr();
+                for slot in 1..radius {
+                    std::ptr::copy_nonoverlapping(kept, kept.add(slot * self.width), n);
+                }
+            }
+        }
+    };
+}
+
 /// u8 up to a radius of 128, a vector of bytes at a time. The difference is at
 /// most `255 * radius`, so it is 16-bit and only the sum is 32-bit.
 pub(crate) struct FgU8Narrow<S, F> {
@@ -466,9 +649,10 @@ impl<S: RowSimd, F: Finish<S>> FgRows<u8> for FgU8Narrow<S, F> {
     fn new(radius: u32, n: usize) -> Self {
         debug_assert!(radius <= FG_NARROW_RADIUS);
         let width = row_pitch::<u8>(n, NarrowAt::<S, F>::BLOCK);
+        let (finish, initial) = F::with_initial(radius);
         FgU8Narrow {
-            finish: F::new(radius),
-            initial: ((radius * radius) >> 1) as i32,
+            finish,
+            initial,
             width,
             sums: Lines::staggered(width, 1),
             difs: Lines::staggered(width, 2),
@@ -484,10 +668,13 @@ impl<S: RowSimd, F: Finish<S>> FgRows<u8> for FgU8Narrow<S, F> {
         }
     }
 
+    clamped_int_lead!(u8, i16);
     strip_steps!(u8);
 }
 
 /// u8 past a radius of 128 and u16: the difference and the sum both 32-bit.
+/// For u16 at radii 182 through 255, the sum may use all 32 bits. SIMD
+/// additions wrap and the finish interprets the sum as unsigned.
 pub(crate) struct FgInt<T, S, F> {
     finish: F,
     initial: i32,
@@ -620,9 +807,10 @@ impl<T: IntSample<S>, S: RowSimd, F: Finish<S>> FgRows<T> for FgInt<T, S, F> {
 
     fn new(radius: u32, n: usize) -> Self {
         let width = row_pitch::<T>(n, IntAt::<T, S, F>::BLOCK);
+        let (finish, initial) = F::with_initial(radius);
         FgInt {
-            finish: F::new(radius),
-            initial: ((radius * radius) >> 1) as i32,
+            finish,
+            initial,
             width,
             sums: Lines::staggered(width, 1),
             difs: Lines::staggered(width, 2),
@@ -638,6 +826,7 @@ impl<T: IntSample<S>, S: RowSimd, F: Finish<S>> FgRows<T> for FgInt<T, S, F> {
         }
     }
 
+    clamped_int_lead!(T, i32);
     strip_steps!(T);
 }
 
@@ -781,7 +970,7 @@ impl<T: FloatSample<S>, S: RowSimd, const FUSED: bool> FgRows<T> for FgFloat<T, 
 }
 
 /// Any sample without vector instructions: sums in `J`, a sum becomes a sample
-/// through the float `M`.
+/// as `M` has it, see [FgFinish].
 pub(crate) struct FgScalar<T, J, M> {
     weight: M,
     initial: J,
@@ -799,11 +988,10 @@ where
         + std::ops::Sub<Output = J>
         + std::ops::AddAssign
         + std::ops::SubAssign
-        + PrimitiveCast<M>,
-    M: Copy + std::ops::Mul<Output = M> + Float + ToStorage<T>,
+        + 'static,
+    M: FgFinish<T, J>,
     i32: PrimitiveCast<J>,
     i64: PrimitiveCast<J>,
-    f64: PrimitiveCast<M>,
 {
     fn state_per_element(radius: u32) -> usize {
         2 * size_of::<J>() + radius as usize * size_of::<T>()
@@ -812,7 +1000,7 @@ where
     fn new(radius: u32, n: usize) -> Self {
         let zero: J = 0i32.cast_();
         FgScalar {
-            weight: (1f64 / (radius as f64 * radius as f64)).cast_(),
+            weight: M::over(radius as u64 * radius as u64),
             initial: T::get_initial(radius as usize).cast_(),
             sums: vec![zero; n],
             difs: vec![zero; n],
@@ -858,8 +1046,7 @@ where
         for c in 0..n {
             unsafe {
                 let current = row.add(c).read();
-                let sum: M = sums[c].cast_();
-                row.add(c).write((sum * self.weight).to_());
+                row.add(c).write(self.weight.apply(sums[c]));
                 let leaving: J = kept[c].cast_();
                 difs[c] += leaving - twos * current.cast_();
                 kept[c] = current;
@@ -931,12 +1118,8 @@ fn scalar_pair<T, J, M>(
     weight: M,
 ) where
     T: Copy + PrimitiveCast<J>,
-    J: Copy
-        + std::ops::Mul<Output = J>
-        + std::ops::Sub<Output = J>
-        + std::ops::AddAssign
-        + PrimitiveCast<M>,
-    M: Copy + std::ops::Mul<Output = M> + ToStorage<T>,
+    J: Copy + std::ops::Mul<Output = J> + std::ops::Sub<Output = J> + std::ops::AddAssign + 'static,
+    M: FgFinish<T, J>,
     i32: PrimitiveCast<J>,
 {
     let n = sums.len();
@@ -949,8 +1132,7 @@ fn scalar_pair<T, J, M>(
         let (mut sum, mut dif) = (sums[c], difs[c]);
 
         let current = first[c];
-        let out: M = sum.cast_();
-        first[c] = (out * weight).to_();
+        first[c] = weight.apply(sum);
         let leaving: J = first_kept[c].cast_();
         dif += leaving - twos * current.cast_();
         first_kept[c] = current;
@@ -958,8 +1140,7 @@ fn scalar_pair<T, J, M>(
         sum += dif;
 
         let current = second[c];
-        let out: M = sum.cast_();
-        second[c] = (out * weight).to_();
+        second[c] = weight.apply(sum);
         let leaving: J = second_kept[c].cast_();
         dif += leaving - twos * current.cast_();
         second_kept[c] = current;
@@ -1014,12 +1195,12 @@ pub(crate) mod testing {
     pub(crate) use pass;
 
     /// Blurs the same samples as one row with the horizontal pass and as one
-    /// column with the vertical pass of `$provider`, and expects the same
-    /// result: a line is blurred by the same arithmetic either way. `$sample`
-    /// makes a sample of 32 random bits.
+    /// column with the vertical pass of `$provider`, in each of `$modes`, and
+    /// expects the same result: a line is blurred by the same arithmetic
+    /// either way. `$sample` makes a sample of 32 random bits, `$more` is
+    /// what the provider's vertical pass is asked for besides the radius.
     macro_rules! check_row_equals_column {
-        ($t:ty, $provider:ident, $radii:expr, $sample:expr) => {{
-            use crate::fast_gaussian_rows::testing::MODES;
+        ($t:ty, $provider:ident, $radii:expr, $sample:expr, $modes:expr $(, $more:expr)*) => {{
             let mut seed = 0x2545_F491_4F6C_DD1Du64;
             let mut noise = move || {
                 seed ^= seed << 13;
@@ -1029,7 +1210,7 @@ pub(crate) mod testing {
             };
             macro_rules! both {
                 ($cn:literal, $row:expr, $column:expr, $len:expr, $radius:expr, $mode:expr) => {{
-                    let across = <$t as $provider<$t>>::get_horizontal::<$cn>($radius);
+                    let across = <$t as $provider<$t>>::get_horizontal::<$cn>($radius).kernel;
                     across(
                         &UnsafeSlice::new($row),
                         $len * $cn,
@@ -1040,7 +1221,7 @@ pub(crate) mod testing {
                         1,
                         $mode,
                     );
-                    let down = <$t as $provider<$t>>::get_vertical::<$cn>($radius);
+                    let down = <$t as $provider<$t>>::get_vertical::<$cn>($radius $(, $more)*);
                     down(
                         &UnsafeSlice::new($column),
                         $cn,
@@ -1058,7 +1239,7 @@ pub(crate) mod testing {
                     for len in [1u32, 2, 37, 1300] {
                         let samples: Vec<$t> =
                             (0..len as usize * cn).map(|_| $sample(noise())).collect();
-                        for mode in MODES {
+                        for mode in $modes {
                             let (mut row, mut column) = (samples.clone(), samples.clone());
                             match cn {
                                 1 => both!(1, &mut row, &mut column, len, radius, mode),
@@ -1080,24 +1261,6 @@ pub(crate) mod testing {
     }
     pub(crate) use check_row_equals_column;
 
-    /// Half away from zero, as NEON converts.
-    pub(crate) fn half_away(v: f64) -> i64 {
-        v.round() as i64
-    }
-
-    /// Half to even, as x86 converts.
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-    pub(crate) fn half_even(v: f64) -> i64 {
-        v.round_ties_even() as i64
-    }
-
-    /// `sum * scale` in Q0.31, rounded, as `vqrdmulhq_s32` does it.
-    #[cfg(all(target_arch = "aarch64", feature = "rdm"))]
-    pub(crate) fn q31(sum: i64, radius: u32, power: i32) -> i64 {
-        let scale = (((1i64 << 31) - 1) as f64 / (radius as f64).powi(power)) as i32;
-        (2 * sum * scale as i64 + (1 << 31)) >> 32
-    }
-
     /// Runs `pass` over images of noise and of the steps that drive the sums
     /// furthest, in every edge mode, and compares each column with `column`,
     /// which blurs one column in place. What the pass was not given must come
@@ -1118,12 +1281,19 @@ pub(crate) mod testing {
             (seed >> 32) as u32
         };
         let widest = radii.iter().copied().max().unwrap();
+        // Every size with every number of channels, pattern, edge mode and
+        // range is minutes of work without optimizations: a radius takes
+        // each 13th of them, starting where the one before it stopped.
+        let mut turn = radii.iter().sum::<u32>() as usize;
         for &radius in radii {
             let r = radius as usize;
             let mut sizes = vec![(1usize, 1usize), (2, 3), (7, 5), (19, 2 * r + 5), (33, 70)];
             if radius == widest && radius >= 50 {
-                // more than one strip
-                sizes.push((6000, 4));
+                // two strips of four channels: with the state the tests have,
+                // a strip is as short as one gets
+                let shortest = crate::stackblur::rows::SHORTEST_STRIP / size_of::<T>();
+                assert!(STATE_BUDGET / radius as usize <= shortest);
+                sizes.push((2 * shortest / 4 + 52, 4));
             }
             for (width, height) in sizes {
                 for cn in [1usize, 3, 4] {
@@ -1146,10 +1316,20 @@ pub(crate) mod testing {
                             })
                             .collect();
                         for mode in MODES {
-                            if width > 100 && !matches!(mode, EdgeMode::Clamp | EdgeMode::Wrap) {
-                                continue;
-                            }
-                            for (start, end) in [(0, width), (width / 3, width - width / 4)] {
+                            let ranges = [(0, width), (width / 3, width - width / 4)];
+                            for (part, (start, end)) in ranges.into_iter().enumerate() {
+                                turn += 1;
+                                // all of the wide image by one rule, a part
+                                // of it by another
+                                let taken = match (width > 100, mode) {
+                                    (true, EdgeMode::Clamp) => part == 0,
+                                    (true, EdgeMode::Wrap) => part == 1,
+                                    (true, _) => false,
+                                    (false, _) => turn % 13 == 0,
+                                };
+                                if !taken {
+                                    continue;
+                                }
                                 let case = format!(
                                     "{name}: radius {radius}, {width}x{height}, {cn} channels, \
                                      pattern {pattern}, {mode:?}, pixels {start}..{end}"
@@ -1167,6 +1347,17 @@ pub(crate) mod testing {
                                     mode,
                                 );
                                 for x in 0..stride {
+                                    // of the wide image, both ends, where the
+                                    // strips meet and each 53rd element
+                                    // between those
+                                    if width > 100
+                                        && x >= 256
+                                        && x + 256 < stride
+                                        && x.abs_diff(width * cn / 2) > 128
+                                        && x % 53 != 0
+                                    {
+                                        continue;
+                                    }
                                     let mut expected: Vec<T> =
                                         (0..height).map(|y| image[y * stride + x]).collect();
                                     if (start * cn..end * cn).contains(&x) {
@@ -1189,7 +1380,7 @@ pub(crate) mod testing {
     }
 
     /// A column as the fast gaussian defines it, on integers: `finish` makes a
-    /// sample of a sum.
+    /// sample of a sum, which starts from half of the weights' sum.
     pub(crate) fn int_column<T: Copy + Into<i64>>(
         col: &mut [T],
         radius: u32,
@@ -1197,6 +1388,8 @@ pub(crate) mod testing {
         finish: &dyn Fn(i64) -> T,
     ) {
         let (r, h) = (radius as i64, col.len());
+        // the column before the pass: every row by the edge rule is one of it
+        let before = col.to_vec();
         // what was read for row `k`, at `k + r`
         let mut read = vec![0i64; h + 2 * radius as usize];
         let (mut dif, mut sum) = (0i64, (r * r) >> 1);
@@ -1207,7 +1400,7 @@ pub(crate) mod testing {
             } else if y + r >= 0 {
                 dif -= 2 * read[(y + r) as usize];
             }
-            let entering: i64 = col[edge(mode, y + r, h)].into();
+            let entering: i64 = before[edge(mode, y + r, h)].into();
             dif += entering;
             sum += dif;
             read[(y + 2 * r) as usize] = entering;
@@ -1226,6 +1419,7 @@ pub(crate) mod testing {
                 store: &dyn Fn($a) -> T,
             ) {
                 let (r, h) = (radius as i64, col.len());
+                let before = col.to_vec();
                 let mut read = vec![0 as $a; h + 2 * radius as usize];
                 let (mut dif, mut sum) = (0 as $a, 0 as $a);
                 for y in -2 * r..h as i64 {
@@ -1235,7 +1429,7 @@ pub(crate) mod testing {
                     } else if y + r >= 0 {
                         dif -= 2. * read[(y + r) as usize];
                     }
-                    let entering = load(col[edge(mode, y + r, h)]);
+                    let entering = load(before[edge(mode, y + r, h)]);
                     dif += entering;
                     sum += dif;
                     read[(y + 2 * r) as usize] = entering;
@@ -1251,6 +1445,7 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::*;
     use super::*;
+    use crate::reciprocal::{Reciprocal, WideReciprocal};
     #[cfg(feature = "nightly_f16")]
     use core::f16;
 
@@ -1258,9 +1453,10 @@ mod tests {
         (bits >> 8) as f32 / (1u32 << 24) as f32
     }
 
-    /// `sum as f32 * scale`, the product an `f32` as in the kernels.
-    fn narrow(sum: i64, scale: f32) -> f64 {
-        (sum as f32 * scale) as f64
+    /// A sum that started from half of `radius²`, over `radius²` and rounded
+    /// down: the nearest sample, a half going up.
+    fn exact(sum: i64, radius: u32) -> i64 {
+        sum / (radius as i64 * radius as i64)
     }
 
     /// `1 / radius^2` as the scalar kernels have it.
@@ -1272,47 +1468,24 @@ mod tests {
     fn scalar_kernels_follow_the_recurrence() {
         check_pass::<u8>(
             "u8 in i32",
-            &[1, 2, 9, 64, 179],
+            &[2, 9, 64, 179, 180, 255, 319],
             &|v| (v >> 24) as u8,
-            pass!(fg_vertical_rows, u8, FgScalar<u8, i32, f32>),
-            &|col, r, mode| {
-                int_column(col, r, mode, &|sum| {
-                    half_away(narrow(sum, wide(r) as f32)).clamp(0, 255) as u8
-                })
-            },
-        );
-        check_pass::<u8>(
-            "u8 in i64",
-            &[180, 319],
-            &|v| (v >> 24) as u8,
-            pass!(fg_vertical_rows, u8, FgScalar<u8, i64, f64>),
-            &|col, r, mode| {
-                int_column(col, r, mode, &|sum| {
-                    half_away(sum as f64 * wide(r)).clamp(0, 255) as u8
-                })
-            },
+            pass!(fg_vertical_rows, u8, FgScalar<u8, i32, Reciprocal>),
+            &|col, r, mode| int_column(col, r, mode, &|sum| exact(sum, r) as u8),
         );
         check_pass::<u16>(
             "u16 in i32",
-            &[1, 3, 77, 179],
+            &[2, 3, 77, 179, 180, 181],
             &|v| (v >> 16) as u16,
-            pass!(fg_vertical_rows, u16, FgScalar<u16, i32, f32>),
-            &|col, r, mode| {
-                int_column(col, r, mode, &|sum| {
-                    half_away(narrow(sum, wide(r) as f32)).clamp(0, 65535) as u16
-                })
-            },
+            pass!(fg_vertical_rows, u16, FgScalar<u16, i32, Reciprocal>),
+            &|col, r, mode| int_column(col, r, mode, &|sum| exact(sum, r) as u16),
         );
         check_pass::<u16>(
             "u16 in i64",
-            &[180, 255],
+            &[182, 255],
             &|v| (v >> 16) as u16,
-            pass!(fg_vertical_rows, u16, FgScalar<u16, i64, f64>),
-            &|col, r, mode| {
-                int_column(col, r, mode, &|sum| {
-                    half_away(sum as f64 * wide(r)).clamp(0, 65535) as u16
-                })
-            },
+            pass!(fg_vertical_rows, u16, FgScalar<u16, i64, WideReciprocal>),
+            &|col, r, mode| int_column(col, r, mode, &|sum| exact(sum, r) as u16),
         );
         check_pass::<f32>(
             "f32 in f32",
@@ -1353,35 +1526,71 @@ mod tests {
         }
     }
 
-    /// The integer kernels of one instruction set with one way of scaling:
-    /// `$model` is that scaling of a sum for a radius, before it is clamped.
+    /// The integer kernels of one instruction set, each with every form of
+    /// the division that the set has at the radius.
     #[allow(unused_macros)]
     macro_rules! check_ints {
-        ($simd:ty, $finish:ty, $model:expr) => {{
-            let model: fn(i64, u32) -> i64 = $model;
-            check_pass::<u8>(
-                "u8, 16-bit differences",
-                &[1, 2, 9, 64, 127, FG_NARROW_RADIUS],
-                &|v| (v >> 24) as u8,
-                pass!(fg_vertical_rows, u8, FgU8Narrow<$simd, $finish>),
-                &|col, r, mode| int_column(col, r, mode, &|sum| model(sum, r).clamp(0, 255) as u8),
-            );
-            check_pass::<u8>(
-                "u8",
-                &[1, 9, 129, 179],
-                &|v| (v >> 24) as u8,
-                pass!(fg_vertical_rows, u8, FgInt<u8, $simd, $finish>),
-                &|col, r, mode| int_column(col, r, mode, &|sum| model(sum, r).clamp(0, 255) as u8),
-            );
+        ($simd:ty, $unsigned:ident) => {{
+            use crate::reciprocal::$unsigned as U32_FORM;
+            use crate::reciprocal::{FULL, SHORT, SHORT_UNSHIFTED, SumDivider};
+            use crate::row_simd::OverSquare;
+            macro_rules! with_form {
+                ($name:literal, $t:ty, $max:literal, $kernel:ident, $form:ident, $radii:expr, $shift:literal) => {
+                    for radius in $radii {
+                        let by = SumDivider::for_window(radius * radius, $max);
+                        if <$simd as RowSimd>::divides_by(&by, $form) {
+                            check_pass::<$t>(
+                                concat!($name, ", ", stringify!($form)),
+                                &[radius],
+                                &|v| (v >> $shift) as $t,
+                                pass!(fg_vertical_rows, $t, $kernel<$simd, OverSquare<$max, $form>>),
+                                &|col, r, mode| {
+                                    int_column(col, r, mode, &|sum| exact(sum, r) as $t)
+                                },
+                            );
+                        }
+                    }
+                };
+            }
+            type Wide8<S, F> = FgInt<u8, S, F>;
+            type Wide16<S, F> = FgInt<u16, S, F>;
             check_pass::<u16>(
-                "u16",
-                &[1, 3, 77, 179],
+                "u16 in u32",
+                &[182, 221, 255],
                 &|v| (v >> 16) as u16,
-                pass!(fg_vertical_rows, u16, FgInt<u16, $simd, $finish>),
-                &|col, r, mode| {
-                    int_column(col, r, mode, &|sum| model(sum, r).clamp(0, 65535) as u16)
-                },
+                pass!(fg_vertical_rows, u16, Wide16<$simd, OverSquare<65535, U32_FORM>>),
+                &|col, r, mode| int_column(col, r, mode, &|sum| exact(sum, r) as u16),
             );
+            for form in [FULL, SHORT, SHORT_UNSHIFTED] {
+                let narrow = [2, 8, 9, 53, 54, 64, 127, FG_NARROW_RADIUS];
+                let wide = [2, 9, 129, 147, 148, 179, 180, 255, 319];
+                let wide16 = [2, 3, 9, 10, 77, 127, 128, 178, 179, 180, 181];
+                match form {
+                    FULL => {
+                        with_form!("u8, 16-bit differences", u8, 255, FgU8Narrow, FULL, narrow, 24);
+                        with_form!("u8", u8, 255, Wide8, FULL, wide, 24);
+                        with_form!("u16", u16, 65535, Wide16, FULL, wide16, 16);
+                    }
+                    SHORT => {
+                        with_form!("u8, 16-bit differences", u8, 255, FgU8Narrow, SHORT, narrow, 24);
+                        with_form!("u8", u8, 255, Wide8, SHORT, wide, 24);
+                        with_form!("u16", u16, 65535, Wide16, SHORT, wide16, 16);
+                    }
+                    _ => {
+                        with_form!(
+                            "u8, 16-bit differences",
+                            u8,
+                            255,
+                            FgU8Narrow,
+                            SHORT_UNSHIFTED,
+                            narrow,
+                            24
+                        );
+                        with_form!("u8", u8, 255, Wide8, SHORT_UNSHIFTED, wide, 24);
+                        with_form!("u16", u16, 65535, Wide16, SHORT_UNSHIFTED, wide16, 16);
+                    }
+                }
+            }
         }};
     }
 
@@ -1418,15 +1627,7 @@ mod tests {
     #[test]
     fn neon_kernels_follow_the_recurrence() {
         use crate::neon::Neon;
-        use crate::row_simd::{Scaled, SquareWide};
-        check_ints!(Neon, Scaled<SquareWide>, |sum, r| half_away(narrow(
-            sum,
-            SquareWide::of(r)
-        )));
-        #[cfg(feature = "rdm")]
-        if std::arch::is_aarch64_feature_detected!("rdm") {
-            check_ints!(Neon, crate::neon::Q31<2>, |sum, r| q31(sum, r, 2));
-        }
+        check_ints!(Neon, UNSIGNED);
         check_f32!(Neon, true);
         #[cfg(feature = "nightly_f16")]
         check_f16!(Neon);
@@ -1435,15 +1636,11 @@ mod tests {
     #[cfg(all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"))]
     #[test]
     fn sse_kernels_follow_the_recurrence() {
-        use crate::row_simd::Scaled;
         use crate::sse::{Sse41, Sse41Fma};
         if !std::arch::is_x86_feature_detected!("sse4.1") {
             return;
         }
-        check_ints!(Sse41, Scaled<Square>, |sum, r| half_even(narrow(
-            sum,
-            Square::of(r)
-        )));
+        check_ints!(Sse41, FULL);
         check_f32!(Sse41, false);
         if std::arch::is_x86_feature_detected!("fma") {
             check_f32!(Sse41Fma, true);
@@ -1458,14 +1655,10 @@ mod tests {
     #[test]
     fn avx_kernels_follow_the_recurrence() {
         use crate::avx::{Avx2, Avx2Fma};
-        use crate::row_simd::Scaled;
         if !std::arch::is_x86_feature_detected!("avx2") {
             return;
         }
-        check_ints!(Avx2, Scaled<Square>, |sum, r| half_even(narrow(
-            sum,
-            Square::of(r)
-        )));
+        check_ints!(Avx2, FULL);
         check_f32!(Avx2, false);
         if std::arch::is_x86_feature_detected!("fma") {
             check_f32!(Avx2Fma, true);

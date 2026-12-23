@@ -31,18 +31,6 @@ use crate::row_simd::{RowSimd, RowSimdLarge};
 use core::f16;
 use std::arch::x86_64::*;
 
-/// Adding it to a 64-bit integer under `2^51` in size gives the bits of that
-/// integer as an `f64` plus this, and the other way round to the nearest
-/// integer: the conversions AVX2 has no instruction for.
-const MAGIC: u64 = 0x0018000000000000;
-
-/// `1.5 * 2^52`. Adding its bits to a 64-bit integer under `2^51` in size
-/// gives the bits of that integer plus this as an `f64`, and a sum that is
-/// rounded onto it is rounded to a whole number. Unlike [MAGIC] it keeps the
-/// values out of the subnormal range, which a CPU works through many times
-/// slower and reads as zero when denormals-are-zero is set.
-const MAGIC_FMA: f64 = 6755399441055744.0;
-
 /// One half of a vector of `i16` as `i32`.
 ///
 /// Not closures in the methods that use them: these have to end up inside the
@@ -58,34 +46,30 @@ fn widen_i16(v: __m256i, high: bool) -> __m256i {
     }
 }
 
-/// The low half of each `i64` times `scale`, to the nearest integer.
+/// Convert an integer below 2^51 to f64 and round its scaled value back
+/// to an integer. At 1.5 * 2^52 adjacent floats differ by exactly one.
+/// Both paths keep intermediates normal even when flushing subnormals.
 #[inline(always)]
-fn scaled_low(v: __m256i, scale: __m256d, magic: __m256d) -> __m128i {
+pub(super) unsafe fn scaled_i64<const FMA: bool>(v: __m256i, scale: __m256d) -> __m256i {
     unsafe {
+        let magic = _mm256_set1_pd(6755399441055744.0);
         let wide = _mm256_sub_pd(
             _mm256_castsi256_pd(_mm256_add_epi64(v, _mm256_castpd_si256(magic))),
             magic,
         );
-        let scaled = _mm256_add_pd(_mm256_mul_pd(wide, scale), magic);
-        let whole = _mm256_sub_epi64(_mm256_castpd_si256(scaled), _mm256_castpd_si256(magic));
-        _mm256_castsi256_si128(_mm256_permute4x64_epi64::<0x08>(
-            _mm256_shuffle_epi32::<0x88>(whole),
-        ))
+        let scaled = if FMA {
+            _mm256_fmadd_pd(wide, scale, magic)
+        } else {
+            _mm256_add_pd(_mm256_mul_pd(wide, scale), magic)
+        };
+        _mm256_sub_epi64(_mm256_castpd_si256(scaled), _mm256_castpd_si256(magic))
     }
 }
 
-/// [scaled_low] with a fused multiply-add: the same whole number, the product
-/// rounded once, without the subnormal values.
 #[inline(always)]
-fn scaled_low_fma(v: __m256i, scale: __m256d) -> __m128i {
+unsafe fn scaled_low<const FMA: bool>(v: __m256i, scale: __m256d) -> __m128i {
     unsafe {
-        let magic = _mm256_set1_pd(MAGIC_FMA);
-        let wide = _mm256_sub_pd(
-            _mm256_castsi256_pd(_mm256_add_epi64(v, _mm256_castpd_si256(magic))),
-            magic,
-        );
-        let scaled = _mm256_fmadd_pd(wide, scale, magic);
-        let whole = _mm256_sub_epi64(_mm256_castpd_si256(scaled), _mm256_castpd_si256(magic));
+        let whole = scaled_i64::<FMA>(v, scale);
         _mm256_castsi256_si128(_mm256_permute4x64_epi64::<0x08>(
             _mm256_shuffle_epi32::<0x88>(whole),
         ))
@@ -109,6 +93,7 @@ macro_rules! avx_row_simd {
             type I16 = __m256i;
             type I32 = __m256i;
             type F32 = __m256;
+            type F64 = __m256d;
 
             #[inline(always)]
             unsafe fn run<R>(f: impl FnOnce() -> R) -> R {
@@ -288,22 +273,16 @@ macro_rules! avx_row_simd {
             }
 
             #[inline(always)]
-            unsafe fn scale_i32(v: __m256i, scale: f32) -> __m256i {
-                unsafe {
-                    _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_cvtepi32_ps(v), _mm256_set1_ps(scale)))
-                }
+            unsafe fn div_i32<const FORM: u8>(
+                v: __m256i,
+                by: crate::reciprocal::SumDivider,
+            ) -> __m256i {
+                unsafe { crate::avx::_mm256_div_epi32::<FORM>(v, by) }
             }
 
             #[inline(always)]
-            unsafe fn trunc_scale_i32(v: __m256i, scale: f32) -> __m256i {
-                unsafe {
-                    _mm256_cvttps_epi32(_mm256_mul_ps(_mm256_cvtepi32_ps(v), _mm256_set1_ps(scale)))
-                }
-            }
-
-            #[inline(always)]
-            unsafe fn mul_i32_n(v: __m256i, n: i32) -> __m256i {
-                unsafe { _mm256_mullo_epi32(v, _mm256_set1_epi32(n)) }
+            fn divides_by(by: &crate::reciprocal::SumDivider, form: u8) -> bool {
+                form == crate::reciprocal::FULL || by.has_float
             }
 
             #[inline(always)]
@@ -337,11 +316,6 @@ macro_rules! avx_row_simd {
             }
 
             #[inline(always)]
-            unsafe fn neg_f32(a: __m256) -> __m256 {
-                unsafe { _mm256_xor_ps(a, _mm256_set1_ps(-0.0)) }
-            }
-
-            #[inline(always)]
             unsafe fn fma_f32(a: __m256, b: __m256, c: __m256) -> __m256 {
                 // the kernels check `FMA` when they are made
                 if $fma {
@@ -349,6 +323,56 @@ macro_rules! avx_row_simd {
                 } else {
                     unreachable!()
                 }
+            }
+
+            #[inline(always)]
+            unsafe fn widen_f32(v: __m256) -> [__m256d; 2] {
+                unsafe {
+                    [
+                        _mm256_cvtps_pd(_mm256_castps256_ps128(v)),
+                        _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(v)),
+                    ]
+                }
+            }
+
+            #[inline(always)]
+            unsafe fn narrow_f64(v: [__m256d; 2]) -> __m256 {
+                unsafe {
+                    _mm256_insertf128_ps::<1>(
+                        _mm256_castps128_ps256(_mm256_cvtpd_ps(v[0])),
+                        _mm256_cvtpd_ps(v[1]),
+                    )
+                }
+            }
+
+            #[inline(always)]
+            unsafe fn load_f64(p: *const f64) -> __m256d {
+                unsafe { _mm256_loadu_pd(p) }
+            }
+
+            #[inline(always)]
+            unsafe fn store_f64(p: *mut f64, v: __m256d) {
+                unsafe { _mm256_storeu_pd(p, v) }
+            }
+
+            #[inline(always)]
+            unsafe fn splat_f64(v: f64) -> __m256d {
+                unsafe { _mm256_set1_pd(v) }
+            }
+
+            #[inline(always)]
+            unsafe fn add_f64(a: __m256d, b: __m256d) -> __m256d {
+                unsafe { _mm256_add_pd(a, b) }
+            }
+
+            #[inline(always)]
+            unsafe fn sub_f64(a: __m256d, b: __m256d) -> __m256d {
+                unsafe { _mm256_sub_pd(a, b) }
+            }
+
+            #[inline(always)]
+            unsafe fn mul_f64(a: __m256d, b: __m256d) -> __m256d {
+                unsafe { _mm256_mul_pd(a, b) }
             }
 
             #[cfg(feature = "nightly_f16")]
@@ -381,11 +405,6 @@ macro_rules! avx_row_simd {
             }
 
             #[inline(always)]
-            unsafe fn add_i64(a: [__m256i; 2], b: [__m256i; 2]) -> [__m256i; 2] {
-                unsafe { [_mm256_add_epi64(a[0], b[0]), _mm256_add_epi64(a[1], b[1])] }
-            }
-
-            #[inline(always)]
             unsafe fn add_i32_i64(acc: [__m256i; 2], v: __m256i) -> [__m256i; 2] {
                 unsafe {
                     [
@@ -399,19 +418,17 @@ macro_rules! avx_row_simd {
             }
 
             #[inline(always)]
-            unsafe fn scale_i64(v: [__m256i; 2], scale: f64) -> __m256i {
+            unsafe fn div_i64(v: [__m256i; 2], quarter: f64) -> __m256i {
                 unsafe {
-                    let scale = _mm256_set1_pd(scale);
-                    if $fma {
-                        return _mm256_inserti128_si256::<1>(
-                            _mm256_castsi128_si256(scaled_low_fma(v[0], scale)),
-                            scaled_low_fma(v[1], scale),
-                        );
-                    }
-                    let magic = _mm256_set1_pd(f64::from_bits(MAGIC));
+                    let scale = _mm256_set1_pd(quarter);
+                    let one = _mm256_set1_epi64x(1);
+                    let v = [
+                        _mm256_or_si256(_mm256_slli_epi64::<2>(v[0]), one),
+                        _mm256_or_si256(_mm256_slli_epi64::<2>(v[1]), one),
+                    ];
                     _mm256_inserti128_si256::<1>(
-                        _mm256_castsi128_si256(scaled_low(v[0], scale, magic)),
-                        scaled_low(v[1], scale, magic),
+                        _mm256_castsi128_si256(scaled_low::<$fma>(v[0], scale)),
+                        scaled_low::<$fma>(v[1], scale),
                     )
                 }
             }

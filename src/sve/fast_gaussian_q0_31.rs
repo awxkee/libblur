@@ -31,6 +31,19 @@ use crate::unsafe_slice::UnsafeSlice;
 use crate::util::ScratchBuffer;
 use std::arch::aarch64::*;
 
+/// `v / div` rounded down, for the `div` of `scale` and each `v` from 0 to
+/// `i32::MAX`: see [Reciprocal](crate::reciprocal::Reciprocal).
+#[inline]
+#[target_feature(enable = "sve2", enable = "sve")]
+pub(crate) fn svdiv_s32(v: svint32_t, scale: crate::reciprocal::Reciprocal) -> svint32_t {
+    // the multiplier is 2³¹ and a rest under it: `v * rest / 2³¹`, then half
+    // of that and `v` is the product over 2³²
+    let all = svptrue_b32();
+    let rest = svqdmulh_n_s32(v, (scale.multiplier - (1 << 31)) as i32);
+    let high = svhadd_u32_x(all, svreinterpret_u32_s32(v), svreinterpret_u32_s32(rest));
+    svreinterpret_s32_u32(svlsr_n_u32_x(all, high, scale.shift - 32))
+}
+
 #[repr(C, align(16))]
 #[derive(Copy, Clone, Default)]
 pub(crate) struct SveI32x4(pub(crate) [i32; 4]);
@@ -74,9 +87,7 @@ fn fg_horizontal_pass_neon_sve<const CN: usize>(
 
         let pv_cn = svwhilelt_b32_u32(0u32, CN as u32);
 
-        const Q: f64 = ((1i64 << 31i64) - 1) as f64;
-        let weight = Q / (radius as f64 * radius as f64);
-        let v_weight = weight as i32;
+        let scale = crate::reciprocal::Reciprocal::new(radius * radius);
 
         let mut yy = start;
 
@@ -104,11 +115,11 @@ fn fg_horizontal_pass_neon_sve<const CN: usize>(
                 if x >= 0 {
                     let current_px = x as usize * CN;
 
-                    let prepared_px0 = svqrdmulh_n_s32(summs0, v_weight);
-                    let prepared_px1 = svqrdmulh_n_s32(summs1, v_weight);
-                    let prepared_px2 = svqrdmulh_n_s32(summs2, v_weight);
-                    let prepared_px3 = svqrdmulh_n_s32(summs3, v_weight);
-                    let prepared_px4 = svqrdmulh_n_s32(summs4, v_weight);
+                    let prepared_px0 = svdiv_s32(summs0, scale);
+                    let prepared_px1 = svdiv_s32(summs1, scale);
+                    let prepared_px2 = svdiv_s32(summs2, scale);
+                    let prepared_px3 = svdiv_s32(summs3, scale);
+                    let prepared_px4 = svdiv_s32(summs4, scale);
 
                     let dst_ptr0 = bytes.get_ptr(current_y0 + current_px);
                     let dst_ptr1 = bytes.get_ptr(current_y1 + current_px);
@@ -230,7 +241,7 @@ fn fg_horizontal_pass_neon_sve<const CN: usize>(
                 if x >= 0 {
                     let current_px = (x as u32 * CN as u32) as usize;
 
-                    let prepared_px_s32 = svqrdmulh_n_s32(summs, v_weight);
+                    let prepared_px_s32 = svdiv_s32(summs, scale);
 
                     let bytes_offset = current_y + current_px;
                     svst1b_u32(
@@ -315,9 +326,7 @@ fn fg_vertical_pass_neon_sve<const CN: usize>(
         let height_wide = height as i64;
         let radius_64 = radius as i64;
 
-        const Q: f64 = ((1i64 << 31i64) - 1) as f64;
-        let weight = Q / (radius as f64 * radius as f64);
-        let v_weight = weight as i32;
+        let scale = crate::reciprocal::Reciprocal::new(radius * radius);
 
         let mut xx = start;
 
@@ -346,11 +355,11 @@ fn fg_vertical_pass_neon_sve<const CN: usize>(
                 if y >= 0 {
                     let current_y = (y * stride as i64) as usize;
 
-                    let prepared_px0 = svqrdmulh_n_s32(summs0, v_weight);
-                    let prepared_px1 = svqrdmulh_n_s32(summs1, v_weight);
-                    let prepared_px2 = svqrdmulh_n_s32(summs2, v_weight);
-                    let prepared_px3 = svqrdmulh_n_s32(summs3, v_weight);
-                    let prepared_px4 = svqrdmulh_n_s32(summs4, v_weight);
+                    let prepared_px0 = svdiv_s32(summs0, scale);
+                    let prepared_px1 = svdiv_s32(summs1, scale);
+                    let prepared_px2 = svdiv_s32(summs2, scale);
+                    let prepared_px3 = svdiv_s32(summs3, scale);
+                    let prepared_px4 = svdiv_s32(summs4, scale);
 
                     svst1b_u32(
                         pv_cn,
@@ -480,7 +489,7 @@ fn fg_vertical_pass_neon_sve<const CN: usize>(
                 if y >= 0 {
                     let current_y = (y * stride as i64) as usize;
 
-                    let prepared_px = svqrdmulh_n_s32(summs, v_weight);
+                    let prepared_px = svdiv_s32(summs, scale);
                     svst1b_u32(
                         pv_cn,
                         bytes.get_ptr(current_y + current_px),

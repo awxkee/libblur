@@ -30,6 +30,9 @@ use std::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
+use crate::box_filter::box_blur::{BoxMean, MEAN_BY_DIVISION, MEAN_BY_FLOAT, RoundedMean};
+use crate::box_filter::sse::rgba16::mean_epi32;
+
 pub(crate) fn sse_ring_vertical_row_summ16(
     src: &[&[u16]; 2],
     dst: &mut [u16],
@@ -37,12 +40,16 @@ pub(crate) fn sse_ring_vertical_row_summ16(
     radius: u32,
 ) {
     unsafe {
-        sse_ring_vertical_row_summ_impl16(src, dst, working_row, radius);
+        if RoundedMean::by_float(radius) {
+            sse_ring_vertical_row_summ_impl16::<MEAN_BY_FLOAT>(src, dst, working_row, radius);
+        } else {
+            sse_ring_vertical_row_summ_impl16::<MEAN_BY_DIVISION>(src, dst, working_row, radius);
+        }
     }
 }
 
 #[target_feature(enable = "sse4.1")]
-unsafe fn sse_ring_vertical_row_summ_impl16(
+unsafe fn sse_ring_vertical_row_summ_impl16<const FORM: u8>(
     src: &[&[u16]; 2],
     dst: &mut [u16],
     working_row: &mut [u32],
@@ -50,8 +57,7 @@ unsafe fn sse_ring_vertical_row_summ_impl16(
 ) {
     let next_row = src[1];
     let previous_row = src[0];
-    let weight = 1. / (radius as f32 * 2. + 1.);
-    let v_weight = _mm_set1_ps(weight);
+    let mean = RoundedMean::new(radius * 2 + 1);
 
     for (((src_next, src_previous), buffer), dst) in next_row
         .as_chunks::<16>()
@@ -67,20 +73,10 @@ unsafe fn sse_ring_vertical_row_summ_impl16(
             let mut weight2 = _mm_loadu_si128(buffer.get_unchecked(8..).as_ptr() as *const _);
             let mut weight3 = _mm_loadu_si128(buffer.get_unchecked(12..).as_ptr() as *const _);
 
-            let w0 = _mm_cvtepi32_ps(weight0);
-            let w1 = _mm_cvtepi32_ps(weight1);
-            let w2 = _mm_cvtepi32_ps(weight2);
-            let w3 = _mm_cvtepi32_ps(weight3);
-
-            let z0 = _mm_mul_ps(w0, v_weight);
-            let z1 = _mm_mul_ps(w1, v_weight);
-            let z2 = _mm_mul_ps(w2, v_weight);
-            let z3 = _mm_mul_ps(w3, v_weight);
-
-            let k0 = _mm_cvtps_epi32(z0);
-            let k1 = _mm_cvtps_epi32(z1);
-            let k2 = _mm_cvtps_epi32(z2);
-            let k3 = _mm_cvtps_epi32(z3);
+            let k0 = mean_epi32::<FORM>(weight0, mean);
+            let k1 = mean_epi32::<FORM>(weight1, mean);
+            let k2 = mean_epi32::<FORM>(weight2, mean);
+            let k3 = mean_epi32::<FORM>(weight3, mean);
 
             let r0 = _mm_packus_epi32(k0, k1);
             let r1 = _mm_packus_epi32(k2, k3);
@@ -132,7 +128,7 @@ unsafe fn sse_ring_vertical_row_summ_impl16(
     {
         let mut weight0 = *buffer;
 
-        *dst = ((weight0 as f32 * weight).round() as u32).min(u16::MAX as u32) as u16;
+        *dst = mean.mean(weight0);
 
         weight0 += *src_next as u32;
         weight0 -= *src_previous as u32;

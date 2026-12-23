@@ -29,6 +29,14 @@
 use crate::primitives::PrimitiveCast;
 use crate::unsafe_slice::UnsafeSlice;
 
+/// Half-open range of rows or columns assigned to one worker. The product
+/// can exceed usize on 32-bit targets even when the image fits in memory.
+#[inline]
+pub(super) fn worker_bounds(len: u32, thread: usize, threads: usize) -> (usize, usize) {
+    let boundary = |i: usize| (i as u64 * u64::from(len) / threads as u64) as usize;
+    (boundary(thread), boundary(thread + 1))
+}
+
 pub(crate) trait StackBlurWorkingPass<T, const CN: usize>
 where
     T: Copy + Default + 'static,
@@ -50,4 +58,12 @@ where
         thread: usize,
         total_threads: usize,
     );
+}
+
+#[test]
+fn worker_bounds_cover_large_axes() {
+    // The last boundary needs an intermediate product of exactly 2^32.
+    assert_eq!(worker_bounds(1 << 26, 63, 64), (63 << 20, 1 << 26));
+    assert_eq!(worker_bounds(7, 1, 3), (2, 4));
+    assert_eq!(worker_bounds(1, 0, 3), (0, 0));
 }

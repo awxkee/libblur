@@ -48,7 +48,13 @@ pub(crate) fn fgn_horizontal_pass_avx_u16<const CN: usize>(
 ) {
     unsafe {
         let unit = HorizontalExecutionUnit::<CN>::default();
-        unit.pass(bytes, stride, width, height, radius, start, end, edge_mode);
+        use crate::reciprocal::{FULL, SHORT, SumDivider};
+        // picked once for the pass: the loops are compiled for each form
+        if SumDivider::for_cube(radius, 65535).0.has_float {
+            unit.pass::<SHORT>(bytes, stride, width, height, radius, start, end, edge_mode);
+        } else {
+            unit.pass::<FULL>(bytes, stride, width, height, radius, start, end, edge_mode);
+        }
     }
 }
 
@@ -57,7 +63,7 @@ struct HorizontalExecutionUnit<const CN: usize> {}
 
 impl<const CN: usize> HorizontalExecutionUnit<CN> {
     #[target_feature(enable = "avx2")]
-    fn pass(
+    fn pass<const FORM: u8>(
         &self,
         bytes: &UnsafeSlice<u16>,
         stride: u32,
@@ -76,8 +82,10 @@ impl<const CN: usize> HorizontalExecutionUnit<CN> {
 
             let radius_64 = radius as i64;
 
-            let weight = 1.0f32 / ((radius as f32) * (radius as f32) * (radius as f32));
-            let v_weight = _mm256_set1_ps(weight);
+            let (by, initial) = crate::reciprocal::SumDivider::for_cube(radius, 65535);
+            // the sums start from half of what the weights add up to, which
+            // makes the division a rounding to the nearest
+            let half = _mm256_set1_epi32(initial);
 
             let mut yy = start;
 
@@ -88,8 +96,8 @@ impl<const CN: usize> HorizontalExecutionUnit<CN> {
                 let mut ders0 = _mm256_setzero_si256();
                 let mut ders1 = _mm256_setzero_si256();
 
-                let mut summs0 = _mm256_setzero_si256();
-                let mut summs1 = _mm256_setzero_si256();
+                let mut summs0 = half;
+                let mut summs1 = half;
 
                 let current_y0 = ((yy as i64) * (stride as i64)) as usize;
                 let current_y1 = ((yy as i64 + 1) * (stride as i64)) as usize;
@@ -102,14 +110,8 @@ impl<const CN: usize> HorizontalExecutionUnit<CN> {
                     ($x:expr, $store:ident) => {{
                         let current_px = $x as usize * CN;
 
-                        let ps01 = _mm256_cvtepi32_ps(summs0);
-                        let ps23 = _mm256_cvtepi32_ps(summs1);
-
-                        let r01 = _mm256_mul_ps(ps01, v_weight);
-                        let r23 = _mm256_mul_ps(ps23, v_weight);
-
-                        let e01 = _mm256_cvtps_epi32(r01);
-                        let e23 = _mm256_cvtps_epi32(r23);
+                        let e01 = crate::avx::_mm256_div_epi32::<FORM>(summs0, by);
+                        let e23 = crate::avx::_mm256_div_epi32::<FORM>(summs1, by);
 
                         let prepared_px0 = _mm256_castsi256_si128(e01);
                         let prepared_px1 = _mm256_extracti128_si256::<1>(e01);
@@ -266,7 +268,7 @@ impl<const CN: usize> HorizontalExecutionUnit<CN> {
             for y in yy..height.min(end) {
                 let mut diffs = _mm_setzero_si128();
                 let mut ders = _mm_setzero_si128();
-                let mut summs = _mm_setzero_si128();
+                let mut summs = _mm256_castsi256_si128(half);
 
                 let current_y = ((y as i64) * (stride as i64)) as usize;
 
@@ -274,10 +276,7 @@ impl<const CN: usize> HorizontalExecutionUnit<CN> {
                     if x >= 0 {
                         let current_px = x as usize * CN;
 
-                        let prepared_px_s32 = _mm_cvtps_epi32(_mm_mul_ps(
-                            _mm_cvtepi32_ps(summs),
-                            _mm256_castps256_ps128(v_weight),
-                        ));
+                        let prepared_px_s32 = crate::sse::_mm_div_epi32::<FORM>(summs, by);
 
                         let bytes_offset = current_y + current_px;
 

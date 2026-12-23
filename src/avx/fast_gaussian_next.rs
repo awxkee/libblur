@@ -27,7 +27,7 @@
 
 use crate::EdgeMode;
 use crate::avx::utils::_mm256_mul_by_3_epi32;
-use crate::edge_mode::clamp_edge;
+use crate::fast_gaussian_rows::HorizontalTail;
 use crate::sse::{_mm_mul_by_3_epi32, load_u8_s32_fast, store_u8_u32};
 use crate::sse::{load_u8_s32_fast_wide, store_u8_u32_wide};
 use crate::unsafe_slice::UnsafeSlice;
@@ -50,7 +50,13 @@ pub(crate) fn fgn_horizontal_pass_avx2_u8<const CHANNELS_COUNT: usize>(
 ) {
     unsafe {
         let unit = HorizontalExecutionUnit::<CHANNELS_COUNT>::default();
-        unit.pass(bytes, stride, width, height, radius, start, end, edge_mode);
+        use crate::reciprocal::{FULL, SHORT, SumDivider};
+        // picked once for the pass: the loops are compiled for each form
+        if SumDivider::for_cube(radius, 255).0.has_float {
+            unit.pass::<SHORT>(bytes, stride, width, height, radius, start, end, edge_mode);
+        } else {
+            unit.pass::<FULL>(bytes, stride, width, height, radius, start, end, edge_mode);
+        }
     }
 }
 
@@ -59,7 +65,7 @@ struct HorizontalExecutionUnit<const CN: usize> {}
 
 impl<const CN: usize> HorizontalExecutionUnit<CN> {
     #[target_feature(enable = "avx2")]
-    fn pass(
+    fn pass<const FORM: u8>(
         &self,
         bytes: &UnsafeSlice<u8>,
         stride: u32,
@@ -74,15 +80,17 @@ impl<const CN: usize> HorizontalExecutionUnit<CN> {
             let mut full_buffer = ScratchBuffer::<[AvxSseI32x8; 3], 1024>::new(1024);
             let buffer = full_buffer.as_mut_slice();
 
-            let width_wide = width as i64;
-
             let radius_64 = radius as i64;
-            let weight = 1.0f32 / ((radius as f32) * (radius as f32) * (radius as f32));
-            let v_weight = _mm256_set1_ps(weight);
+            let (by, initial) = crate::reciprocal::SumDivider::for_cube(radius, 255);
+            // the sums start from half of what the weights add up to, which
+            // makes the division a rounding to the nearest
+            let half = _mm256_set1_epi32(initial);
 
             let mut yy = start;
+            let mut tail = HorizontalTail::<CN>::new(width, 3 * radius / 2, edge_mode, 6);
 
             while yy + 6 <= height.min(end) {
+                let source = tail.rows::<6>(bytes, stride, yy);
                 let mut diffs0 = _mm256_setzero_si256();
                 let mut diffs1 = _mm256_setzero_si256();
                 let mut diffs2 = _mm256_setzero_si256();
@@ -91,9 +99,9 @@ impl<const CN: usize> HorizontalExecutionUnit<CN> {
                 let mut ders1 = _mm256_setzero_si256();
                 let mut ders2 = _mm256_setzero_si256();
 
-                let mut summs0 = _mm256_setzero_si256();
-                let mut summs1 = _mm256_setzero_si256();
-                let mut summs2 = _mm256_setzero_si256();
+                let mut summs0 = half;
+                let mut summs1 = half;
+                let mut summs2 = half;
 
                 let current_y0 = ((yy as i64) * (stride as i64)) as usize;
                 let current_y1 = ((yy as i64 + 1) * (stride as i64)) as usize;
@@ -108,17 +116,9 @@ impl<const CN: usize> HorizontalExecutionUnit<CN> {
                     ($x:expr, $store:ident) => {{
                         let current_px = $x as usize * CN;
 
-                        let ps01 = _mm256_cvtepi32_ps(summs0);
-                        let ps23 = _mm256_cvtepi32_ps(summs1);
-                        let ps45 = _mm256_cvtepi32_ps(summs2);
-
-                        let r01 = _mm256_mul_ps(ps01, v_weight);
-                        let r23 = _mm256_mul_ps(ps23, v_weight);
-                        let r45 = _mm256_mul_ps(ps45, v_weight);
-
-                        let e01 = _mm256_cvtps_epi32(r01);
-                        let e23 = _mm256_cvtps_epi32(r23);
-                        let e45 = _mm256_cvtps_epi32(r45);
+                        let e01 = crate::avx::_mm256_div_epi32::<FORM>(summs0, by);
+                        let e23 = crate::avx::_mm256_div_epi32::<FORM>(summs1, by);
+                        let e45 = crate::avx::_mm256_div_epi32::<FORM>(summs2, by);
 
                         let prepared_px0 = _mm256_castsi256_si128(e01);
                         let prepared_px1 = _mm256_extracti128_si256::<1>(e01);
@@ -179,18 +179,10 @@ impl<const CN: usize> HorizontalExecutionUnit<CN> {
                     }};
                 }
 
-                // Brings pixel `$px` of each row into the window at step `$x`, read with
-                // `$load`.
+                // Read the entering pixel from each row at step `$x`.
                 macro_rules! enter {
-                    ($x:expr, $px:expr, $load:ident) => {{
-                        let next_row_px = $px * CN;
-                        let s_ptr0 = bytes.get_ptr(current_y0 + next_row_px);
-                        let s_ptr1 = bytes.get_ptr(current_y1 + next_row_px);
-                        let s_ptr2 = bytes.get_ptr(current_y2 + next_row_px);
-                        let s_ptr3 = bytes.get_ptr(current_y3 + next_row_px);
-                        let s_ptr4 = bytes.get_ptr(current_y4 + next_row_px);
-                        let s_ptr5 = bytes.get_ptr(current_y5 + next_row_px);
-
+                    ($x:expr, $ptrs:expr, $load:ident) => {{
+                        let [s_ptr0, s_ptr1, s_ptr2, s_ptr3, s_ptr4, s_ptr5] = $ptrs;
                         let pixel_color0 = $load::<CN>(s_ptr0);
                         let pixel_color1 = $load::<CN>(s_ptr1);
                         let pixel_color2 = $load::<CN>(s_ptr2);
@@ -232,16 +224,14 @@ impl<const CN: usize> HorizontalExecutionUnit<CN> {
                     }};
                 }
 
-                // Brings in the pixel the edge mode picks for step `$x`: read wide unless
-                // it is the last pixel of its row.
+                // Read RGB as four bytes only when another sample follows.
                 macro_rules! enter_at_edge {
                     ($x:expr) => {{
-                        let next_row_x =
-                            clamp_edge!(edge_mode, $x + 3 * radius_64 / 2, 0, width_wide);
-                        if next_row_x < (width_wide - 1) as usize {
-                            enter!($x, next_row_x, load_u8_s32_fast_wide);
+                        let (pixels, wide) = source.edge($x);
+                        if wide {
+                            enter!($x, pixels, load_u8_s32_fast_wide);
                         } else {
-                            enter!($x, next_row_x, load_u8_s32_fast);
+                            enter!($x, pixels, load_u8_s32_fast);
                         }
                     }};
                 }
@@ -289,15 +279,10 @@ impl<const CN: usize> HorizontalExecutionUnit<CN> {
                 // values: the 4th one read is ignored, and the 4th one written is the next
                 // pixel's first, which is written next. It must not be the value read in
                 // the same step, so the pixel coming in has to be at least 2 ahead.
-                let ahead = 3 * radius_64 / 2;
-                let inner = if ahead >= 2 {
-                    (width_wide - 1 - ahead).max(0)
-                } else {
-                    0
-                };
+                let inner = source.first_tail();
                 for x in 0..inner {
                     emit!(x, store_u8_u32_wide);
-                    enter!(x, (x + ahead) as usize, load_u8_s32_fast_wide);
+                    enter!(x, source.interior(x), load_u8_s32_fast_wide);
                 }
 
                 // the window has reached the row's end
@@ -309,9 +294,10 @@ impl<const CN: usize> HorizontalExecutionUnit<CN> {
             }
 
             for y in yy..height.min(end) {
+                let source = tail.rows::<1>(bytes, stride, y);
                 let mut diffs = _mm_setzero_si128();
                 let mut ders = _mm_setzero_si128();
-                let mut summs = _mm_setzero_si128();
+                let mut summs = _mm256_castsi256_si128(half);
 
                 let current_y = ((y as i64) * (stride as i64)) as usize;
 
@@ -319,10 +305,7 @@ impl<const CN: usize> HorizontalExecutionUnit<CN> {
                     if x >= 0 {
                         let current_px = x as usize * CN;
 
-                        let prepared_px_s32 = _mm_cvtps_epi32(_mm_mul_ps(
-                            _mm_cvtepi32_ps(summs),
-                            _mm256_castps256_ps128(v_weight),
-                        ));
+                        let prepared_px_s32 = crate::sse::_mm_div_epi32::<FORM>(summs, by);
 
                         let bytes_offset = current_y + current_px;
 
@@ -366,11 +349,7 @@ impl<const CN: usize> HorizontalExecutionUnit<CN> {
                         diffs = _mm_sub_epi32(diffs, _mm_mul_by_3_epi32(stored));
                     }
 
-                    let next_row_y = (y as usize) * (stride as usize);
-                    let next_row_x = clamp_edge!(edge_mode, x + 3 * radius_64 / 2, 0, width_wide);
-                    let next_row_px = next_row_x * CN;
-
-                    let s_ptr = bytes.get_ptr(next_row_y + next_row_px);
+                    let ([s_ptr], _) = source.edge(x);
 
                     let pixel_color = load_u8_s32_fast::<CN>(s_ptr);
 

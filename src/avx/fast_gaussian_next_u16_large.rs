@@ -35,41 +35,6 @@ use std::arch::x86_64::*;
 
 #[inline]
 #[target_feature(enable = "avx2")]
-fn _xx256_cvtepi64_pd(x: __m256i) -> __m256d {
-    let magic = _mm256_castpd_si256(_mm256_set1_pd(f64::from_bits(0x0018000000000000)));
-    let x = _mm256_add_epi64(x, magic);
-    _mm256_sub_pd(_mm256_castsi256_pd(x), _mm256_castsi256_pd(magic))
-}
-
-#[inline]
-#[target_feature(enable = "avx2")]
-fn _xx256_cvtpd_epi64(x: __m256d) -> __m256i {
-    let magic = _mm256_set1_pd(f64::from_bits(0x0018000000000000));
-    let x = _mm256_add_pd(x, magic);
-    _mm256_sub_epi64(_mm256_castpd_si256(x), _mm256_castpd_si256(magic))
-}
-
-/// `1.5 * 2^52`: see `MAGIC_FMA` of the row kernels.
-const MAGIC_FMA: f64 = 6755399441055744.0;
-
-/// `x * weight` to the nearest integer, the product rounded once: what the
-/// two conversions above give around a multiply, without their subnormal
-/// values, which a CPU works through many times slower.
-#[inline(always)]
-fn scaled_fma(x: __m256i, weight: __m256d) -> __m256i {
-    unsafe {
-        let magic = _mm256_set1_pd(MAGIC_FMA);
-        let wide = _mm256_sub_pd(
-            _mm256_castsi256_pd(_mm256_add_epi64(x, _mm256_castpd_si256(magic))),
-            magic,
-        );
-        let scaled = _mm256_fmadd_pd(wide, weight, magic);
-        _mm256_sub_epi64(_mm256_castpd_si256(scaled), _mm256_castpd_si256(magic))
-    }
-}
-
-#[inline]
-#[target_feature(enable = "avx2")]
 fn _xx256_cvtepi64_epi32(v: __m256i) -> __m128i {
     let shuffled = _mm256_shuffle_epi32::<0x88>(v);
     let packed = _mm256_permute4x64_epi64::<0x08>(shuffled);
@@ -149,8 +114,12 @@ impl<const CN: usize> HorizontalExecutionUnit<CN> {
 
             let radius_64 = radius as i64;
 
-            let weight = 1.0 / ((radius as f64) * (radius as f64) * (radius as f64));
+            // a quarter of one over the weights, for four times a sum and
+            // one: the sum over the weights to the nearest, a half going up,
+            // with the one keeping the product away from a half
+            let weight = 0.25 / ((radius as f64) * (radius as f64) * (radius as f64));
             let v_weight = _mm256_set1_pd(weight);
+            let one = _mm256_set1_epi64x(1);
 
             for y in start..height.min(end) {
                 let mut diffs = _mm_setzero_si128();
@@ -163,11 +132,8 @@ impl<const CN: usize> HorizontalExecutionUnit<CN> {
                     if x >= 0 {
                         let current_px = x as usize * CN;
 
-                        let prepared_px_s64 = if FMA {
-                            scaled_fma(summs, v_weight)
-                        } else {
-                            _xx256_cvtpd_epi64(_mm256_mul_pd(_xx256_cvtepi64_pd(summs), v_weight))
-                        };
+                        let sum = _mm256_or_si256(_mm256_slli_epi64::<2>(summs), one);
+                        let prepared_px_s64 = super::row_simd::scaled_i64::<FMA>(sum, v_weight);
                         let prepared_px_s32 = _xx256_cvtepi64_epi32(prepared_px_s64);
 
                         let bytes_offset = current_y + current_px;

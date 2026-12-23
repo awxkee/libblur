@@ -45,6 +45,8 @@ use image::{
 /// * `radius`: radius limited into 2..1449
 /// * `threading_policy` - Threads usage policy
 ///
+/// Returns `None` when the image cannot be blurred: a zero width or height, or a layout
+/// that `image` does not hold as one of the buffers handled here.
 #[must_use]
 pub fn stack_blur_image(
     image: DynamicImage,
@@ -60,7 +62,7 @@ pub fn stack_blur_image(
                 gray.height(),
                 FastBlurChannels::Plane,
             );
-            stack_blur(&mut blur_image, radius, threading_policy).unwrap();
+            stack_blur(&mut blur_image, radius, threading_policy).ok()?;
             let new_gray_image = GrayImage::from_raw(gray.width(), gray.height(), new_image)?;
             Some(DynamicImage::ImageLuma8(new_gray_image))
         }
@@ -87,7 +89,7 @@ pub fn stack_blur_image(
                 FastBlurChannels::Plane,
             );
 
-            stack_blur(&mut intensity_image, radius, threading_policy).unwrap();
+            stack_blur(&mut intensity_image, radius, threading_policy).ok()?;
 
             let mut alpha_image = BlurImageMut::borrow(
                 &mut alpha_plane,
@@ -96,7 +98,7 @@ pub fn stack_blur_image(
                 FastBlurChannels::Plane,
             );
 
-            stack_blur(&mut alpha_image, radius, threading_policy).unwrap();
+            stack_blur(&mut alpha_image, radius, threading_policy).ok()?;
 
             let mut new_raw_buffer =
                 vec![
@@ -128,7 +130,7 @@ pub fn stack_blur_image(
                 rgb_image.height(),
                 FastBlurChannels::Channels3,
             );
-            stack_blur(&mut blur_image, radius, threading_policy).unwrap();
+            stack_blur(&mut blur_image, radius, threading_policy).ok()?;
             let new_rgb_image =
                 RgbImage::from_raw(rgb_image.width(), rgb_image.height(), new_image)?;
             Some(DynamicImage::ImageRgb8(new_rgb_image))
@@ -141,7 +143,7 @@ pub fn stack_blur_image(
                 rgba_image.height(),
                 FastBlurChannels::Channels4,
             );
-            stack_blur(&mut blur_image, radius, threading_policy).unwrap();
+            stack_blur(&mut blur_image, radius, threading_policy).ok()?;
             let new_rgba_image =
                 RgbaImage::from_raw(rgba_image.width(), rgba_image.height(), new_image)?;
             Some(DynamicImage::ImageRgba8(new_rgba_image))
@@ -156,7 +158,7 @@ pub fn stack_blur_image(
                 FastBlurChannels::Plane,
             );
 
-            stack_blur_u16(&mut blur_image, radius, threading_policy).unwrap();
+            stack_blur_u16(&mut blur_image, radius, threading_policy).ok()?;
 
             let new_rgb_image = ImageBuffer::<Luma<u16>, Vec<u16>>::from_raw(
                 luma_16.width(),
@@ -195,9 +197,9 @@ pub fn stack_blur_image(
                 FastBlurChannels::Plane,
             );
 
-            stack_blur_u16(&mut blur_image, radius, threading_policy).unwrap();
+            stack_blur_u16(&mut blur_image, radius, threading_policy).ok()?;
 
-            stack_blur_u16(&mut blur_image1, radius, threading_policy).unwrap();
+            stack_blur_u16(&mut blur_image1, radius, threading_policy).ok()?;
 
             let mut new_raw_buffer =
                 vec![0u16; gray_alpha_16.width() as usize * gray_alpha_16.height() as usize * 2];
@@ -228,7 +230,7 @@ pub fn stack_blur_image(
                 FastBlurChannels::Channels3,
             );
 
-            stack_blur_u16(&mut blur_image, radius, threading_policy).unwrap();
+            stack_blur_u16(&mut blur_image, radius, threading_policy).ok()?;
 
             let new_rgb_image = ImageBuffer::<Rgb<u16>, Vec<u16>>::from_raw(
                 rgb_16_image.width(),
@@ -247,7 +249,7 @@ pub fn stack_blur_image(
                 FastBlurChannels::Channels4,
             );
 
-            stack_blur_u16(&mut blur_image, radius, threading_policy).unwrap();
+            stack_blur_u16(&mut blur_image, radius, threading_policy).ok()?;
 
             let new_rgba_image = ImageBuffer::<Rgba<u16>, Vec<u16>>::from_raw(
                 rgba_16_image.width(),
@@ -266,7 +268,7 @@ pub fn stack_blur_image(
                 FastBlurChannels::Channels3,
             );
 
-            stack_blur_f32(&mut blur_image, radius, threading_policy).unwrap();
+            stack_blur_f32(&mut blur_image, radius, threading_policy).ok()?;
 
             let new_rgb_image = ImageBuffer::<Rgb<f32>, Vec<f32>>::from_raw(
                 rgb_image_f32.width(),
@@ -285,7 +287,7 @@ pub fn stack_blur_image(
                 FastBlurChannels::Channels4,
             );
 
-            stack_blur_f32(&mut blur_image, radius, threading_policy).unwrap();
+            stack_blur_f32(&mut blur_image, radius, threading_policy).ok()?;
 
             let new_rgb_image = ImageBuffer::<Rgba<f32>, Vec<f32>>::from_raw(
                 rgba_image_f32.width(),

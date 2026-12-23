@@ -26,7 +26,6 @@
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 use crate::EdgeMode;
-use crate::avx::fast_gaussian_next_f32::AvxSseF32x8;
 use crate::avx::utils::_mm256_opt_fnmlaf_ps;
 use crate::edge_mode::clamp_edge;
 use crate::sse::{_mm_opt_fnmlaf_ps, load_f32, store_f32};
@@ -37,6 +36,10 @@ use crate::util::{ScratchBuffer, fast_gaussian_ring};
 use std::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
+
+#[repr(C, align(32))]
+#[derive(Copy, Clone, Default)]
+pub(crate) struct AvxSseF32x8(pub(crate) [f32; 8]);
 
 pub(crate) fn fg_horizontal_pass_avx_f32<const CN: usize>(
     slice: &UnsafeSlice<f32>,

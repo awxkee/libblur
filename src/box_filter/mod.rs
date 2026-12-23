@@ -28,6 +28,12 @@
 #[cfg(all(target_arch = "x86_64", feature = "avx"))]
 mod avx;
 mod box_blur;
+#[cfg(any(
+    all(target_arch = "aarch64", feature = "neon"),
+    all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"),
+    all(target_arch = "x86_64", feature = "avx")
+))]
+mod float_rows;
 #[cfg(all(target_arch = "aarch64", feature = "neon"))]
 mod neon;
 #[cfg(any(

@@ -30,30 +30,23 @@ mod horizontal;
 #[cfg(feature = "nightly_f16")]
 mod horizontal_f16;
 mod horizontal_f32;
-#[cfg(feature = "rdm")]
-mod horizontal_q0_31;
 mod rows_float;
 mod rows_u8;
 mod vertical;
 #[cfg(feature = "nightly_f16")]
 mod vertical_f16;
 mod vertical_f32;
-#[cfg(feature = "rdm")]
-mod vertical_q0_31;
 
 pub(crate) use horizontal::HorizontalNeonStackBlurPass;
+#[cfg(feature = "rdm")]
+pub(crate) use horizontal::HorizontalNeonStackBlurPassQ0_31;
 #[cfg(feature = "nightly_f16")]
 pub(crate) use horizontal_f16::HorizontalNeonStackBlurPassFloat16;
 pub(crate) use horizontal_f32::HorizontalNeonStackBlurPassFloat32;
-#[cfg(feature = "rdm")]
-pub(crate) use horizontal_q0_31::HorizontalNeonStackBlurPassQ0_31;
 pub(crate) use vertical::VerticalNeonStackBlurPass;
 #[cfg(feature = "nightly_f16")]
 pub(crate) use vertical_f16::VerticalNeonStackBlurPassFloat16;
 pub(crate) use vertical_f32::VerticalNeonStackBlurPassFloat32;
 #[cfg(feature = "rdm")]
-pub(crate) use vertical_q0_31::VerticalNeonStackBlurPassQ0_31;
-
-#[derive(Clone, Copy, Default)]
-#[repr(C, align(16))]
-pub(crate) struct NeonVectorI32x4([i32; 4]);
+pub(crate) type VerticalNeonStackBlurPassQ0_31<const CN: usize> =
+    VerticalNeonStackBlurPass<CN, true>;

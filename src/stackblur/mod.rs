@@ -54,6 +54,7 @@ pub mod stack_blur_f16;
 pub mod stack_blur_f32;
 mod stack_blur_pass;
 mod stack_blur_u16;
+mod stack_sum;
 #[cfg(all(target_arch = "aarch64", feature = "sve"))]
 mod sve;
 mod vertical;

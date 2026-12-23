@@ -33,10 +33,6 @@ mod fast_gaussian_f16;
 mod fast_gaussian_f32;
 #[cfg(feature = "sse")]
 mod fast_gaussian_next;
-#[cfg(all(feature = "sse", feature = "nightly_f16"))]
-mod fast_gaussian_next_f16;
-#[cfg(feature = "sse")]
-mod fast_gaussian_next_f32;
 #[cfg(feature = "sse")]
 mod fast_gaussian_next_u16;
 #[cfg(feature = "sse")]
@@ -55,10 +51,6 @@ pub(crate) use fast_gaussian_f16::fg_horizontal_pass_sse_f16;
 pub(crate) use fast_gaussian_f32::fg_horizontal_pass_sse_f32;
 #[cfg(feature = "sse")]
 pub(crate) use fast_gaussian_next::fgn_horizontal_pass_sse_u8;
-#[cfg(all(feature = "sse", feature = "nightly_f16"))]
-pub(crate) use fast_gaussian_next_f16::fast_gaussian_next_horizontal_pass_sse_f16;
-#[cfg(feature = "sse")]
-pub(crate) use fast_gaussian_next_f32::fgn_horizontal_pass_sse_f32;
 #[cfg(feature = "sse")]
 pub(crate) use fast_gaussian_next_u16::fgn_horizontal_pass_sse_u16;
 #[cfg(feature = "sse")]

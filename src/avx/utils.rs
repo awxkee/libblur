@@ -78,3 +78,29 @@ pub(crate) fn _mm256_opt_fnmlsf_ps<const FMA: bool>(a: __m256, b: __m256, c: __m
         }
     }
 }
+
+/// `v / div` rounded down, for the `div` of `by` and each `v` from 0 to its
+/// top, by the form `FORM` of [SumDivider](crate::reciprocal::SumDivider),
+/// which `by` has to have.
+#[inline(always)]
+pub(crate) unsafe fn _mm256_div_epi32<const FORM: u8>(
+    v: __m256i,
+    by: crate::reciprocal::SumDivider,
+) -> __m256i {
+    unsafe {
+        if FORM == crate::reciprocal::FULL {
+            // the products of the even and of the odd elements; their high
+            // halves side by side are the products over 2³²
+            let m = _mm256_set1_epi32(by.full.multiplier as i32);
+            let even = _mm256_srli_epi64::<32>(_mm256_mul_epu32(v, m));
+            let odd = _mm256_mul_epu32(_mm256_srli_epi64::<32>(v), m);
+            let high = _mm256_blend_epi16::<0xCC>(even, odd);
+            _mm256_srl_epi32(high, _mm_cvtsi32_si128(by.full.shift as i32 - 32))
+        } else {
+            _mm256_cvttps_epi32(_mm256_mul_ps(
+                _mm256_cvtepi32_ps(v),
+                _mm256_set1_ps(by.float),
+            ))
+        }
+    }
+}

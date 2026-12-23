@@ -28,7 +28,8 @@
  */
 use crate::primitives::PrimitiveCast;
 use crate::stackblur::sliding_window::SlidingWindow;
-use crate::stackblur::stack_blur_pass::StackBlurWorkingPass;
+use crate::stackblur::stack_blur_pass::{StackBlurWorkingPass, worker_bounds};
+use crate::stackblur::stack_sum::StackSum;
 use crate::unsafe_slice::UnsafeSlice;
 use crate::util::ScratchBuffer;
 use std::marker::PhantomData;
@@ -63,6 +64,7 @@ where
         + PrimitiveCast<F>
         + SubAssign
         + PrimitiveCast<T>
+        + StackSum
         + Default,
     T: Copy + PrimitiveCast<J> + Default,
     i32: PrimitiveCast<J>,
@@ -88,16 +90,12 @@ where
         let mut stack_buffer = ScratchBuffer::<SlidingWindow<CN, J>, 1024>::new(div);
         let stacks0 = stack_buffer.as_mut_slice();
 
-        let rad_p_1 = radius as f32 + 1.;
-        let scale_filter_value = (1. / (rad_p_1 * rad_p_1)).cast_();
+        let scale = J::scale(radius);
 
         let wm = width - 1;
         let div = (radius * 2) + 1;
 
-        let min_y = thread * height as usize / total_threads;
-        let max_y = (thread + 1) * height as usize / total_threads;
-
-        let start_y = min_y;
+        let (start_y, max_y) = worker_bounds(height, thread, total_threads);
 
         for y in start_y..max_y {
             let mut sum = SlidingWindow::default();
@@ -138,10 +136,7 @@ where
             src_ptr = CN * xp as usize + y * stride as usize;
             let mut dst_ptr = y * stride as usize;
             for _ in 0..width {
-                let sum_intermediate: SlidingWindow<CN, F> = sum.cast();
-                let finalized: SlidingWindow<CN, J> =
-                    (sum_intermediate * scale_filter_value).cast();
-                finalized.to_store(pixels, dst_ptr);
+                sum.normalized(scale).to_store(pixels, dst_ptr);
 
                 dst_ptr += CN;
 
@@ -188,6 +183,7 @@ where
         + PrimitiveCast<F>
         + SubAssign
         + PrimitiveCast<T>
+        + StackSum
         + Default,
     T: Copy + PrimitiveCast<J> + Default,
     i32: PrimitiveCast<J>,

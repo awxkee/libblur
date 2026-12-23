@@ -57,39 +57,27 @@ where
     pub fn from_components(r: J, g: J, b: J, a: J) -> SlidingWindow<COMPS, J> {
         SlidingWindow { r, g, b, a }
     }
+}
 
+impl<const COMPS: usize, J> SlidingWindow<COMPS, J>
+where
+    J: Copy + Default + crate::stackblur::stack_sum::StackSum,
+{
+    /// Each sum over the window's weights: see [StackSum](crate::stackblur::stack_sum::StackSum).
     #[inline]
-    pub fn cast<T>(&self) -> SlidingWindow<COMPS, T>
-    where
-        J: PrimitiveCast<T>,
-        T: Default + Copy + 'static,
-    {
-        if COMPS == 1 {
-            SlidingWindow::from_components(self.r.cast_(), T::default(), T::default(), T::default())
-        } else if COMPS == 2 {
-            SlidingWindow::from_components(
-                self.r.cast_(),
-                self.g.cast_(),
-                T::default(),
-                T::default(),
-            )
-        } else if COMPS == 3 {
-            SlidingWindow::from_components(
-                self.r.cast_(),
-                self.g.cast_(),
-                self.b.cast_(),
-                T::default(),
-            )
-        } else if COMPS == 4 {
-            SlidingWindow::from_components(
-                self.r.cast_(),
-                self.g.cast_(),
-                self.b.cast_(),
-                self.a.cast_(),
-            )
-        } else {
-            unimplemented!();
+    pub fn normalized(&self, scale: J::Scale) -> SlidingWindow<COMPS, J> {
+        let mut out = SlidingWindow::new();
+        out.r = self.r.normalized(scale);
+        if COMPS > 1 {
+            out.g = self.g.normalized(scale);
         }
+        if COMPS > 2 {
+            out.b = self.b.normalized(scale);
+        }
+        if COMPS > 3 {
+            out.a = self.a.normalized(scale);
+        }
+        out
     }
 }
 

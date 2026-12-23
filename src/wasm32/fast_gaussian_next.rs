@@ -67,12 +67,14 @@ fn fast_gaussian_next_vertical_pass_impl<const CN: usize>(
         let height_wide = height as i64;
 
         let radius_64 = radius as i64;
-        let weight = 1.0f32 / ((radius as f32) * (radius as f32) * (radius as f32));
-        let f_weight = f32x4_splat(weight);
+        let scale = crate::reciprocal::Reciprocal::new(radius * radius * radius);
+        // the sums start from half of what the weights add up to, which makes
+        // the division a rounding to the nearest
+        let half = i32x4_splat((radius * radius * radius / 2) as i32);
         for x in start..std::cmp::min(width, end) {
             let mut diffs = i32x4_splat(0);
             let mut ders = i32x4_splat(0);
-            let mut summs = i32x4_splat(0);
+            let mut summs = half;
 
             let start_y = 0 - 3 * radius as i64;
             for y in start_y..height_wide {
@@ -80,10 +82,7 @@ fn fast_gaussian_next_vertical_pass_impl<const CN: usize>(
 
                 if y >= 0 {
                     let current_px = (x * CN as u32) as usize;
-                    let prepared_px_s32 = i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_mul(
-                        f32x4_convert_i32x4(summs),
-                        f_weight,
-                    )));
+                    let prepared_px_s32 = crate::wasm32::u32x4_div(summs, scale);
                     let prepared_u16 = u32x4_pack_trunc_u16x8(prepared_px_s32, prepared_px_s32);
                     let prepared_u8 = u16x8_pack_trunc_u8x16(prepared_u16, prepared_u16);
 
@@ -179,12 +178,14 @@ fn fast_gaussian_next_horizontal_pass_impl<const CN: usize>(
         let width_wide = width as i64;
 
         let radius_64 = radius as i64;
-        let weight = 1.0f32 / ((radius as f32) * (radius as f32) * (radius as f32));
-        let f_weight = f32x4_splat(weight);
+        let scale = crate::reciprocal::Reciprocal::new(radius * radius * radius);
+        // the sums start from half of what the weights add up to, which makes
+        // the division a rounding to the nearest
+        let half = i32x4_splat((radius * radius * radius / 2) as i32);
         for y in start..std::cmp::min(height, end) {
             let mut diffs = i32x4_splat(0);
             let mut ders = i32x4_splat(0);
-            let mut summs = i32x4_splat(0);
+            let mut summs = half;
 
             let current_y = ((y as i64) * (stride as i64)) as usize;
 
@@ -192,10 +193,7 @@ fn fast_gaussian_next_horizontal_pass_impl<const CN: usize>(
                 if x >= 0 {
                     let current_px = x as usize * CN;
 
-                    let prepared_px_s32 = i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_mul(
-                        f32x4_convert_i32x4(summs),
-                        f_weight,
-                    )));
+                    let prepared_px_s32 = crate::wasm32::u32x4_div(summs, scale);
                     let prepared_u16 = u32x4_pack_trunc_u16x8(prepared_px_s32, prepared_px_s32);
                     let prepared_u8 = u16x8_pack_trunc_u8x16(prepared_u16, prepared_u16);
 

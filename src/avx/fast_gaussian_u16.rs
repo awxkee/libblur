@@ -67,12 +67,10 @@ fn fg_horizontal_pass_avx_u16_def<const CN: usize>(
         let mut full_buffer = ScratchBuffer::<[AvxSseI32x8; 3], 1024>::new(1024);
         let buffer = full_buffer.as_mut_slice();
 
-        let initial_sum = ((radius * radius) >> 1) as i32;
+        let (scale, initial_sum) = crate::reciprocal::SumDivider::for_square(radius, 65535);
 
         let radius_64 = radius as i64;
         let width_wide = width as i64;
-
-        let v_weight = _mm256_set1_ps(1f32 / (radius as f32 * radius as f32));
 
         let mut yy = start;
 
@@ -99,17 +97,12 @@ fn fg_horizontal_pass_avx_u16_def<const CN: usize>(
                 ($x:expr, $store:ident) => {{
                     let current_px = ($x as u32 * CN as u32) as usize;
 
-                    let ps01 = _mm256_cvtepi32_ps(summs0);
-                    let ps23 = _mm256_cvtepi32_ps(summs1);
-                    let ps45 = _mm256_cvtepi32_ps(summs2);
-
-                    let r01 = _mm256_mul_ps(ps01, v_weight);
-                    let r23 = _mm256_mul_ps(ps23, v_weight);
-                    let r45 = _mm256_mul_ps(ps45, v_weight);
-
-                    let e01 = _mm256_cvtps_epi32(r01);
-                    let e23 = _mm256_cvtps_epi32(r23);
-                    let e45 = _mm256_cvtps_epi32(r45);
+                    let e01 =
+                        crate::avx::_mm256_div_epi32::<{ crate::reciprocal::FULL }>(summs0, scale);
+                    let e23 =
+                        crate::avx::_mm256_div_epi32::<{ crate::reciprocal::FULL }>(summs1, scale);
+                    let e45 =
+                        crate::avx::_mm256_div_epi32::<{ crate::reciprocal::FULL }>(summs2, scale);
 
                     let prepared_px0 = _mm256_castsi256_si128(e01);
                     let prepared_px1 = _mm256_extracti128_si256::<1>(e01);
@@ -260,9 +253,8 @@ fn fg_horizontal_pass_avx_u16_def<const CN: usize>(
                 if x >= 0 {
                     let current_px = (x as u32 * CN as u32) as usize;
 
-                    let pixel_f32 =
-                        _mm_mul_ps(_mm_cvtepi32_ps(summs), _mm256_castps256_ps128(v_weight));
-                    let pixel_u32 = _mm_cvtps_epi32(pixel_f32);
+                    let pixel_u32 =
+                        crate::sse::_mm_div_epi32::<{ crate::reciprocal::FULL }>(summs, scale);
 
                     let bytes_offset = current_y + current_px;
 

@@ -29,59 +29,67 @@ use crate::neon::store_u16x4_wide;
 use crate::neon::{load_u16_wide, store_u16_u32_x4_wide};
 use std::arch::aarch64::*;
 
-use crate::neon::{load_u16, store_u16_u32_x4, store_u16x4, vmulq_u32_f32};
+use crate::box_filter::box_blur::{BoxMean, MEAN_BY_DIVISION, RoundedMean};
+use crate::neon::{load_u16, store_u16_u32_x4, store_u16x4, vdivq_s32};
+use crate::reciprocal::FULL;
 use crate::unsafe_slice::UnsafeSlice;
 use crate::util::ScratchBuffer;
 
+/// For odd width k, a mean is at least 1/(2k) from any half. Rounding 1/k
+/// to Q31 changes the product by at most 65535*k/2³², strictly less than
+/// 1/(2k) through k = 181. A single rounding multiply then gives the same
+/// result as adding half the kernel and dividing.
+pub(super) const MEAN_BY_Q31: u8 = 2;
+
+#[inline]
+pub(super) fn by_q31(radius: u32) -> bool {
+    (1..=90).contains(&radius)
+}
+
 #[inline(always)]
-fn mul_set_v4(
+pub(crate) fn mean_u32<const FORM: u8>(sum: uint32x4_t, of: RoundedMean) -> uint32x4_t {
+    unsafe {
+        if FORM == MEAN_BY_Q31 {
+            let reciprocal = ((1u32 << 31) + of.half) / (2 * of.half + 1);
+            vreinterpretq_u32_s32(vqrdmulhq_n_s32(
+                vreinterpretq_s32_u32(sum),
+                reciprocal as i32,
+            ))
+        } else {
+            let whole = vaddq_u32(sum, vdupq_n_u32(of.half));
+            vreinterpretq_u32_s32(vdivq_s32::<FULL>(vreinterpretq_s32_u32(whole), of.by))
+        }
+    }
+}
+
+#[inline(always)]
+fn mul_set_v4<const FORM: u8>(
     s1: uint32x4_t,
     s2: uint32x4_t,
     s3: uint32x4_t,
     s4: uint32x4_t,
-    w: float32x4_t,
+    w: RoundedMean,
 ) -> (uint32x4_t, uint32x4_t, uint32x4_t, uint32x4_t) {
-    unsafe {
-        let cv1 = vcvtq_f32_u32(s1);
-        let cv2 = vcvtq_f32_u32(s2);
-        let cv3 = vcvtq_f32_u32(s3);
-        let cv4 = vcvtq_f32_u32(s4);
-
-        let m1 = vmulq_f32(cv1, w);
-        let m2 = vmulq_f32(cv2, w);
-        let m3 = vmulq_f32(cv3, w);
-        let m4 = vmulq_f32(cv4, w);
-
-        let cv1 = vcvtaq_u32_f32(m1);
-        let cv2 = vcvtaq_u32_f32(m2);
-        let cv3 = vcvtaq_u32_f32(m3);
-        let cv4 = vcvtaq_u32_f32(m4);
-        (cv1, cv2, cv3, cv4)
-    }
+    (
+        mean_u32::<FORM>(s1, w),
+        mean_u32::<FORM>(s2, w),
+        mean_u32::<FORM>(s3, w),
+        mean_u32::<FORM>(s4, w),
+    )
 }
 
 #[inline(always)]
-fn mul_set_v2(s1: uint32x4_t, s2: uint32x4_t, w: float32x4_t) -> (uint32x4_t, uint32x4_t) {
-    unsafe {
-        let cv1 = vcvtq_f32_u32(s1);
-        let cv2 = vcvtq_f32_u32(s2);
-
-        let m1 = vmulq_f32(cv1, w);
-        let m2 = vmulq_f32(cv2, w);
-
-        let cv1 = vcvtaq_u32_f32(m1);
-        let cv2 = vcvtaq_u32_f32(m2);
-        (cv1, cv2)
-    }
+fn mul_set_v2<const FORM: u8>(
+    s1: uint32x4_t,
+    s2: uint32x4_t,
+    w: RoundedMean,
+) -> (uint32x4_t, uint32x4_t) {
+    (mean_u32::<FORM>(s1, w), mean_u32::<FORM>(s2, w))
 }
 
 #[inline(always)]
-fn mul_set(s1: uint32x4_t, w: float32x4_t) -> uint32x4_t {
-    unsafe {
-        let cv1 = vcvtq_f32_u32(s1);
-        let m1 = vmulq_f32(cv1, w);
-        vcvtaq_u32_f32(m1)
-    }
+fn mul_set<const FORM: u8>(s1: uint32x4_t, w: RoundedMean) -> uint32x4_t {
+    mean_u32::<FORM>(s1, w)
 }
 
 pub(crate) fn box_blur_horizontal_pass_neon_rgba16<const CN: usize>(
@@ -94,12 +102,18 @@ pub(crate) fn box_blur_horizontal_pass_neon_rgba16<const CN: usize>(
     start_y: u32,
     end_y: u32,
 ) {
-    box_blur_horizontal_pass_neon_impl16::<CN>(
-        src, src_stride, dst, dst_stride, width, radius, start_y, end_y,
-    );
+    if by_q31(radius) {
+        box_blur_horizontal_pass_neon_impl16::<CN, MEAN_BY_Q31>(
+            src, src_stride, dst, dst_stride, width, radius, start_y, end_y,
+        );
+    } else {
+        box_blur_horizontal_pass_neon_impl16::<CN, MEAN_BY_DIVISION>(
+            src, src_stride, dst, dst_stride, width, radius, start_y, end_y,
+        );
+    }
 }
 
-fn box_blur_horizontal_pass_neon_impl16<const CN: usize>(
+fn box_blur_horizontal_pass_neon_impl16<const CN: usize, const FORM: u8>(
     src: &[u16],
     src_stride: u32,
     unsafe_dst: &UnsafeSlice<u16>,
@@ -113,7 +127,7 @@ fn box_blur_horizontal_pass_neon_impl16<const CN: usize>(
     let edge_count = (kernel_size / 2) + 1;
     let v_edge_count = unsafe { vdupq_n_u16(edge_count as u16) };
 
-    let v_weight = unsafe { vdupq_n_f32(1f32 / (radius * 2 + 1) as f32) };
+    let v_weight = RoundedMean::new(radius * 2 + 1);
 
     let half_kernel = kernel_size / 2;
 
@@ -231,7 +245,7 @@ fn box_blur_horizontal_pass_neon_impl16<const CN: usize>(
 
                 unsafe {
                     let (ss0, ss1, ss2, ss3) =
-                        mul_set_v4(store_0, store_1, store_2, store_3, v_weight);
+                        mul_set_v4::<FORM>(store_0, store_1, store_2, store_3, v_weight);
 
                     let bytes_offset_0 = y_dst_shift + px;
                     let bytes_offset_1 = y_dst_shift + dst_stride as usize + px;
@@ -357,7 +371,7 @@ fn box_blur_horizontal_pass_neon_impl16<const CN: usize>(
         for x in 0..width {
             let px = x as usize * CN;
 
-            let scale_store = vmulq_u32_f32(store, v_weight);
+            let scale_store = mul_set::<FORM>(store, v_weight);
 
             let bytes_offset = y_dst_shift + px;
             unsafe {
@@ -412,14 +426,20 @@ pub(crate) fn box_blur_vertical_pass_neon_rgba16(
     end_x: u32,
 ) {
     unsafe {
-        box_blur_vertical_pass_neon_any_rgba16(
-            src, src_stride, dst, dst_stride, w, height, radius, start_x, end_x,
-        );
+        if by_q31(radius) {
+            box_blur_vertical_pass_neon_any_rgba16::<MEAN_BY_Q31>(
+                src, src_stride, dst, dst_stride, w, height, radius, start_x, end_x,
+            );
+        } else {
+            box_blur_vertical_pass_neon_any_rgba16::<MEAN_BY_DIVISION>(
+                src, src_stride, dst, dst_stride, w, height, radius, start_x, end_x,
+            );
+        }
     }
 }
 
 #[target_feature(enable = "neon")]
-fn box_blur_vertical_pass_neon_any_rgba16(
+fn box_blur_vertical_pass_neon_any_rgba16<const FORM: u8>(
     src: &[u16],
     src_stride: u32,
     unsafe_dst: &UnsafeSlice<u16>,
@@ -440,7 +460,7 @@ fn box_blur_vertical_pass_neon_any_rgba16(
         let start_x = start_x as usize;
         let end_x = end_x as usize;
 
-        let v_weight = vdupq_n_f32(1f32 / (radius * 2 + 1) as f32);
+        let v_weight = RoundedMean::new(radius * 2 + 1);
 
         assert!(end_x >= start_x);
 
@@ -596,7 +616,7 @@ fn box_blur_vertical_pass_neon_any_rgba16(
                 {
                     let px = cx;
                     let (scale_store_0, scale_store_1, scale_store_2, scale_store_3) =
-                        mul_set_v4(store_0, store_1, store_2, store_3, v_weight);
+                        mul_set_v4::<FORM>(store_0, store_1, store_2, store_3, v_weight);
 
                     let offset = y_dst_shift + px;
                     let px_16_lo0 = vqmovn_u32(scale_store_0);
@@ -655,7 +675,8 @@ fn box_blur_vertical_pass_neon_any_rgba16(
 
                 {
                     let px = cx;
-                    let (scale_store_0, scale_store_1) = mul_set_v2(store_0, store_1, v_weight);
+                    let (scale_store_0, scale_store_1) =
+                        mul_set_v2::<FORM>(store_0, store_1, v_weight);
 
                     let offset = y_dst_shift + px;
                     let px_16_lo0 = vqmovn_u32(scale_store_0);
@@ -699,7 +720,7 @@ fn box_blur_vertical_pass_neon_any_rgba16(
                 {
                     let px = cx;
 
-                    let scale_store_0 = mul_set(store_0, v_weight);
+                    let scale_store_0 = mul_set::<FORM>(store_0, v_weight);
 
                     let offset = y_dst_shift + px;
                     let px_16_lo0 = vqmovn_u32(scale_store_0);
@@ -738,7 +759,7 @@ fn box_blur_vertical_pass_neon_any_rgba16(
 
                 {
                     let px = cx;
-                    let scale_store_0 = mul_set(store_0, v_weight);
+                    let scale_store_0 = mul_set::<FORM>(store_0, v_weight);
                     let offset = y_dst_shift + px;
                     let px_16_lo0 = vqmovn_u32(scale_store_0);
 
@@ -766,6 +787,28 @@ fn box_blur_vertical_pass_neon_any_rgba16(
                 cx += 1;
                 buf_cx += 1;
             }
+        }
+    }
+}
+
+/// Test both sides of every rounding boundary. Between boundaries the
+/// product increases monotonically, so the endpoints cover every sum.
+#[test]
+fn q31_means_match_integer_rounding() {
+    assert!(!by_q31(91));
+    for radius in 1..=90 {
+        assert!(by_q31(radius));
+        let kernel = 2 * radius + 1;
+        let mean = RoundedMean::new(kernel);
+        for value in 0..65535 {
+            let last = value * kernel + radius;
+            let sums = [last, last + 1, 0, 65535 * kernel];
+            let mut got = [0; 4];
+            unsafe {
+                let result = mean_u32::<MEAN_BY_Q31>(vld1q_u32(sums.as_ptr()), mean);
+                vst1q_u32(got.as_mut_ptr(), result);
+            }
+            assert_eq!(got, [value, value + 1, 0, 65535], "kernel {kernel}");
         }
     }
 }

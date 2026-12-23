@@ -49,14 +49,22 @@ pub(crate) fn fgn_horizontal_pass_sse_u16<const CHANNELS_COUNT: usize>(
     edge_mode: EdgeMode,
 ) {
     unsafe {
-        fgn_horizontal_pass_sse_u16_def::<CHANNELS_COUNT>(
-            bytes, stride, width, height, radius, start, end, edge_mode,
-        );
+        use crate::reciprocal::{FULL, SHORT, SumDivider};
+        // picked once for the pass: the loops are compiled for each form
+        if SumDivider::for_cube(radius, 65535).0.has_float {
+            fgn_horizontal_pass_sse_u16_def::<CHANNELS_COUNT, SHORT>(
+                bytes, stride, width, height, radius, start, end, edge_mode,
+            );
+        } else {
+            fgn_horizontal_pass_sse_u16_def::<CHANNELS_COUNT, FULL>(
+                bytes, stride, width, height, radius, start, end, edge_mode,
+            );
+        }
     }
 }
 
 #[target_feature(enable = "sse4.1")]
-fn fgn_horizontal_pass_sse_u16_def<const CN: usize>(
+fn fgn_horizontal_pass_sse_u16_def<const CN: usize, const FORM: u8>(
     bytes: &UnsafeSlice<u16>,
     stride: u32,
     width: u32,
@@ -66,13 +74,13 @@ fn fgn_horizontal_pass_sse_u16_def<const CN: usize>(
     end: u32,
     edge_mode: EdgeMode,
 ) {
-    fgn_horizontal_pass_sse_u16_impl::<CN>(
+    fgn_horizontal_pass_sse_u16_impl::<CN, FORM>(
         bytes, stride, width, height, radius, start, end, edge_mode,
     );
 }
 
 #[inline(always)]
-fn fgn_horizontal_pass_sse_u16_impl<const CN: usize>(
+fn fgn_horizontal_pass_sse_u16_impl<const CN: usize, const FORM: u8>(
     bytes: &UnsafeSlice<u16>,
     stride: u32,
     width: u32,
@@ -89,8 +97,10 @@ fn fgn_horizontal_pass_sse_u16_impl<const CN: usize>(
         let width_wide = width as i64;
 
         let radius_64 = radius as i64;
-        let weight = 1.0f32 / ((radius as f32) * (radius as f32) * (radius as f32));
-        let v_weight = _mm_set1_ps(weight);
+        let (by, initial) = crate::reciprocal::SumDivider::for_cube(radius, 65535);
+        // the sums start from half of what the weights add up to, which makes
+        // the division a rounding to the nearest
+        let half = _mm_set1_epi32(initial);
 
         let mut yy = start;
 
@@ -105,10 +115,10 @@ fn fgn_horizontal_pass_sse_u16_impl<const CN: usize>(
             let mut ders2 = _mm_setzero_si128();
             let mut ders3 = _mm_setzero_si128();
 
-            let mut summs0 = _mm_setzero_si128();
-            let mut summs1 = _mm_setzero_si128();
-            let mut summs2 = _mm_setzero_si128();
-            let mut summs3 = _mm_setzero_si128();
+            let mut summs0 = half;
+            let mut summs1 = half;
+            let mut summs2 = half;
+            let mut summs3 = half;
 
             let current_y0 = ((yy as i64) * (stride as i64)) as usize;
             let current_y1 = ((yy as i64 + 1) * (stride as i64)) as usize;
@@ -121,20 +131,10 @@ fn fgn_horizontal_pass_sse_u16_impl<const CN: usize>(
                 ($x:expr, $store:ident) => {{
                     let current_px = $x as usize * CN;
 
-                    let ss0 = _mm_cvtepi32_ps(summs0);
-                    let ss1 = _mm_cvtepi32_ps(summs1);
-                    let ss2 = _mm_cvtepi32_ps(summs2);
-                    let ss3 = _mm_cvtepi32_ps(summs3);
-
-                    let r0 = _mm_mul_ps(ss0, v_weight);
-                    let r1 = _mm_mul_ps(ss1, v_weight);
-                    let r2 = _mm_mul_ps(ss2, v_weight);
-                    let r3 = _mm_mul_ps(ss3, v_weight);
-
-                    let prepared_px0 = _mm_cvtps_epi32(r0);
-                    let prepared_px1 = _mm_cvtps_epi32(r1);
-                    let prepared_px2 = _mm_cvtps_epi32(r2);
-                    let prepared_px3 = _mm_cvtps_epi32(r3);
+                    let prepared_px0 = crate::sse::_mm_div_epi32::<FORM>(summs0, by);
+                    let prepared_px1 = crate::sse::_mm_div_epi32::<FORM>(summs1, by);
+                    let prepared_px2 = crate::sse::_mm_div_epi32::<FORM>(summs2, by);
+                    let prepared_px3 = crate::sse::_mm_div_epi32::<FORM>(summs3, by);
 
                     let dst_ptr0 = bytes.get_ptr(current_y0 + current_px);
                     let dst_ptr1 = bytes.get_ptr(current_y1 + current_px);
@@ -310,7 +310,7 @@ fn fgn_horizontal_pass_sse_u16_impl<const CN: usize>(
         for y in yy..height.min(end) {
             let mut diffs = _mm_setzero_si128();
             let mut ders = _mm_setzero_si128();
-            let mut summs = _mm_setzero_si128();
+            let mut summs = half;
 
             let current_y = ((y as i64) * (stride as i64)) as usize;
 
@@ -318,8 +318,7 @@ fn fgn_horizontal_pass_sse_u16_impl<const CN: usize>(
                 if x >= 0 {
                     let current_px = x as usize * CN;
 
-                    let prepared_px_s32 =
-                        _mm_cvtps_epi32(_mm_mul_ps(_mm_cvtepi32_ps(summs), v_weight));
+                    let prepared_px_s32 = crate::sse::_mm_div_epi32::<FORM>(summs, by);
 
                     let bytes_offset = current_y + current_px;
 

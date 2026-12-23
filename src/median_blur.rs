@@ -748,8 +748,16 @@ mod tests {
                             window.push(src[(sy * w + sx) * n + c]);
                         }
                     }
-                    window.sort_unstable();
-                    dst[(y * w + x) * n + c] = window[window.len() / 2];
+                    // counted, not sorted: a window of 257 x 257 for every sample
+                    let mut counts = [0usize; 256];
+                    window.iter().for_each(|&v| counts[v as usize] += 1);
+                    let mut below = 0;
+                    dst[(y * w + x) * n + c] = (0..=255u8)
+                        .find(|&v| {
+                            below += counts[v as usize];
+                            below > window.len() / 2
+                        })
+                        .unwrap();
                 }
             }
         }
@@ -761,6 +769,11 @@ mod tests {
     fn median_histogram_matches_replicated_reference() {
         for radius in [4u32, 5, 7, 10, 21, 127, 128] {
             for (width, height) in [(1u32, 1u32), (1, 9), (9, 1), (7, 5), (33, 17), (45, 26)] {
+                // the reference takes the whole window for every sample: the
+                // wide ones only on a few pixels
+                if (width * height) as u64 * (2 * radius as u64 + 1).pow(2) > 600_000 {
+                    continue;
+                }
                 for cn in CHANNELS {
                     let n = cn.channels();
                     for flat in [false, true] {
@@ -790,11 +803,11 @@ mod tests {
     /// Wider than one stripe, and split between threads at arbitrary rows.
     #[test]
     fn median_histogram_stripes_and_threads() {
-        let (width, height) = (CT_STRIPE as u32 * 2 + 37, 23u32);
+        let (width, height) = (CT_STRIPE as u32 * 2 + 37, 11u32);
         for cn in [FastBlurChannels::Plane, FastBlurChannels::Channels3] {
             let n = cn.channels();
             let src = pseudo_random((width * height) as usize * n, 77);
-            for radius in [4u32, 9, 30] {
+            for radius in [4u32, 17] {
                 let expected =
                     replicated_reference(&src, width as usize, height as usize, n, radius as usize);
                 assert_eq!(

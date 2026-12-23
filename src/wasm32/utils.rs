@@ -111,3 +111,14 @@ pub unsafe fn load_u8_s32_fast<const CN: usize>(ptr: *const u8) -> v128 {
 pub fn i32x4_mul_by_3(v: v128) -> v128 {
     i32x4_add(i32x4_shl(v, 1), v)
 }
+
+/// `v / div` rounded down, for the `div` of `scale` and each `v` from 0 to
+/// `i32::MAX`: see [Reciprocal](crate::reciprocal::Reciprocal).
+#[inline]
+#[target_feature(enable = "simd128")]
+pub(crate) fn u32x4_div(v: v128, scale: crate::reciprocal::Reciprocal) -> v128 {
+    let m = u32x4_splat(scale.multiplier);
+    let low = u64x2_shr(u64x2_extmul_low_u32x4(v, m), scale.shift);
+    let high = u64x2_shr(u64x2_extmul_high_u32x4(v, m), scale.shift);
+    i32x4_shuffle::<0, 2, 4, 6>(low, high)
+}
