@@ -160,13 +160,22 @@ Example comparison time for blurring image 2828x4242 RGBA 8-bit in multithreaded
 ### Fast gaussian next
 
 Very fast.
-Produces very pleasant results close to gaussian. Max radius ~150-180 for u8, for u16 will be less.
+Produces very pleasant results close to gaussian.
 
-O(log R) complexity.
+O(1) complexity: the time does not depend on the radius.
+
+An even radius moves the image half a pixel left and up, an odd one keeps it in place.
+`EdgeMode::Constant` is not supported and works as `EdgeMode::Clamp`.
 
 ```rust
-let mut dst_image = BlurImageMut::borrow(&mut src_bytes, dyn_image.width(), dyn_image.height(), FastBlurChannels::Channels3)
-libblur::fast_gaussian_next(&mut dst_image, 10, ThreadingPolicy::Single, EdgeMode::Wrap).unwrap();
+let mut dst_image = BlurImageMut::borrow(&mut src_bytes, dyn_image.width(), dyn_image.height(), FastBlurChannels::Channels3);
+libblur::fast_gaussian_next(
+    &mut dst_image,
+    AnisotropicRadius::new(10),
+    ThreadingPolicy::Single,
+    EdgeMode2D::new(EdgeMode::Wrap),
+)
+.unwrap();
 ```
 
 Example comparison time for blurring image 2828x4242 RGBA 8-bit in multithreaded mode with 77 radius.
@@ -188,7 +197,9 @@ Example comparison time for blurring image 3000x4000 RGB 8-bit in multithreaded 
 2 sequential box blur ( [theory](https://en.wikipedia.org/wiki/Central_limit_theorem) ) that produces a tent filter.
 Medium speed, good-looking results with large radius `tents` becoming more noticeable
 
-O(1) complexity.
+The boxes have odd widths, so the sigma is met to within about 0.2; a sigma under 0.58 leaves the image as it is.
+
+O(1) complexity: the work per pixel does not depend on the sigma.
 
 ```rust
 let image = BlurImage::borrow(
@@ -198,7 +209,7 @@ let image = BlurImage::borrow(
     FastBlurChannels::Channels3,
 );
 let mut dst_image = BlurImageMut::default();
-libblur::tent_blur(&image, &mut dst_image,10f32, ThreadingPolicy::Single).unwrap();
+libblur::tent_blur(&image, &mut dst_image, CLTParameters::new(10.), ThreadingPolicy::Single).unwrap();
 ```
 
 ### Median blur
@@ -238,7 +249,9 @@ Generally 3 sequential box blurs it is almost gaussian
 blur ( [theory](https://en.wikipedia.org/wiki/Central_limit_theorem) ), slow, really pleasant results.
 Medium speed.
 
-O(1) complexity.
+The boxes have odd widths, so the sigma is met to within about 0.2; a sigma under 0.58 leaves the image as it is.
+
+O(1) complexity: the work per pixel does not depend on the sigma.
 
 ```rust
 let image = BlurImage::borrow(
@@ -248,7 +261,7 @@ let image = BlurImage::borrow(
     FastBlurChannels::Channels3,
 );
 let mut dst_image = BlurImageMut::default();
-libblur::gaussian_box_blur(&image, &mut dst_image, 10f32, ThreadingPolicy::Single).unwrap();
+libblur::gaussian_box_blur(&image, &mut dst_image, CLTParameters::new(10.), ThreadingPolicy::Single).unwrap();
 ```
 
 ### Box blur
@@ -256,7 +269,10 @@ libblur::gaussian_box_blur(&image, &mut dst_image, 10f32, ThreadingPolicy::Singl
 Box blur. Compromise speed with bad looking results.
 Medium speed.
 
-O(1) complexity.
+Both kernel sizes are odd, and the edge pixels are repeated past the edges.
+
+O(1) complexity: the work per pixel does not depend on the kernel size. Each row and column also
+takes one window of setup, which shows only where a kernel is wider than the image.
 
 ```rust
 let image = BlurImage::borrow(
@@ -266,7 +282,7 @@ let image = BlurImage::borrow(
     FastBlurChannels::Channels3,
 );
 let mut dst_image = BlurImageMut::default();
-libblur::box_blur(&image, &mut dst_image,10, ThreadingPolicy::Single).unwrap();
+libblur::box_blur(&image, &mut dst_image, BoxBlurParameters::new(11), ThreadingPolicy::Single).unwrap();
 ```
 
 Example comparison time for blurring image 3000x4000 RGB 8-bit in multithreaded mode with 35 kernel size.
@@ -283,7 +299,7 @@ Example comparison time for blurring image 2828x4242 RGBA 8-bit in multithreaded
 | libblur |   3.45ms   |  6.16ms   |
 | OpenCV  |  15.06ms   |  31.29ms  |
 
-Example comparison time for blurring image 2828x4242 RGBA 8-bit in single-thread mode with 15 radius on MacOS.
+Example comparison time for blurring image 2828x4242 RGBA 8-bit in single-thread mode with 15 kernel size on MacOS.
 
 |                  | Time(NEON) |
 |------------------|:----------:|

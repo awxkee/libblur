@@ -116,6 +116,8 @@ pub fn criterion_benchmark(c: &mut Criterion) {
         .decode()
         .unwrap();
 
+    // this image's own size, not the one of the image before
+    let dimensions = img.dimensions();
     let rgb_image = img.to_rgb8();
     let rgb_src_bytes = rgb_image.as_bytes();
 

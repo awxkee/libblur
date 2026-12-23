@@ -236,21 +236,21 @@ fn main() {
     //     ThreadingPolicy::Adaptive,
     // )
     // .unwrap();
-    median_blur(
-        &cvt.to_immutable_ref(),
-        &mut dst_image,
-        5,
-        ThreadingPolicy::Single,
-    )
-    .unwrap();
-
-    // tent_blur(
+    // median_blur(
     //     &cvt.to_immutable_ref(),
     //     &mut dst_image,
-    //     CLTParameters::new(3.),
+    //     5,
     //     ThreadingPolicy::Single,
     // )
     // .unwrap();
+
+    tent_blur(
+        &cvt.to_immutable_ref(),
+        &mut dst_image,
+        CLTParameters::new(25.),
+        ThreadingPolicy::Single,
+    )
+    .unwrap();
 
     // let mut qq = cvt.linearize(TransferFunction::Srgb, false).unwrap();
 

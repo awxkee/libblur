@@ -29,7 +29,7 @@ use crate::EdgeMode;
 use crate::edge_mode::clamp_edge;
 use crate::unsafe_slice::UnsafeSlice;
 use crate::wasm32::utils::{
-    load_u8_s32_fast, u16x8_pack_trunc_u8x16, u32x4_pack_trunc_u16x8, w_store_u8x8_m4,
+    load_u8_s32_fast, u16x8_pack_trunc_u8x16, u32x4_div, u32x4_pack_trunc_u16x8, w_store_u8x8_m4,
 };
 use std::arch::wasm32::*;
 
@@ -66,7 +66,7 @@ fn fast_gaussian_horizontal_pass_impl<const CN: usize>(
 
         let radius_64 = radius as i64;
         let width_wide = width as i64;
-        let v_weight = f32x4_splat((1f64 / (radius as f64 * radius as f64)) as f32);
+        let scale = crate::reciprocal::Reciprocal::new(radius * radius);
         for y in start..std::cmp::min(height, end) {
             let mut diffs = i32x4_splat(0);
             let mut summs = i32x4_splat(initial_sum);
@@ -78,10 +78,7 @@ fn fast_gaussian_horizontal_pass_impl<const CN: usize>(
                 if x >= 0 {
                     let current_px = ((x.max(0) as u32) * CN as u32) as usize;
 
-                    let prepared_px_s32 = i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_mul(
-                        f32x4_convert_i32x4(summs),
-                        v_weight,
-                    )));
+                    let prepared_px_s32 = u32x4_div(summs, scale);
                     let prepared_u16 = u32x4_pack_trunc_u16x8(prepared_px_s32, prepared_px_s32);
                     let prepared_u8 = u16x8_pack_trunc_u8x16(prepared_u16, prepared_u16);
 
@@ -160,7 +157,7 @@ fn fast_gaussian_vertical_pass_wasm<const CN: usize>(
         let height_wide = height as i64;
 
         let radius_64 = radius as i64;
-        let v_weight = f32x4_splat((1f64 / (radius as f64 * radius as f64)) as f32);
+        let scale = crate::reciprocal::Reciprocal::new(radius * radius);
         for x in start..std::cmp::min(width, end) {
             let mut diffs = i32x4_splat(0);
             let mut summs = i32x4_splat(initial_sum);
@@ -172,10 +169,7 @@ fn fast_gaussian_vertical_pass_wasm<const CN: usize>(
                 if y >= 0 {
                     let current_px = (x * CN as u32) as usize;
 
-                    let prepared_px_s32 = i32x4_trunc_sat_f32x4(f32x4_nearest(f32x4_mul(
-                        f32x4_convert_i32x4(summs),
-                        v_weight,
-                    )));
+                    let prepared_px_s32 = u32x4_div(summs, scale);
                     let prepared_u16 = u32x4_pack_trunc_u16x8(prepared_px_s32, prepared_px_s32);
                     let prepared_u8 = u16x8_pack_trunc_u8x16(prepared_u16, prepared_u16);
 

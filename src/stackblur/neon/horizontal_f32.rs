@@ -26,10 +26,9 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
-use crate::neon::{load_f32_fast, store_f32};
+use crate::neon::{load_f32_fast, load_f32_fast_wide, store_f32, store_f32_wide};
 use crate::stackblur::stack_blur_pass::StackBlurWorkingPass;
 use crate::unsafe_slice::UnsafeSlice;
-use crate::util::ScratchBuffer;
 use std::arch::aarch64::*;
 
 #[derive(Clone, Copy, Default)]
@@ -56,97 +55,105 @@ impl<const CN: usize> HorizontalNeonStackBlurPassFloat32<CN> {
         thread: usize,
         total_threads: usize,
     ) {
+        let start = thread * height as usize / total_threads;
+        let end = (thread + 1) * height as usize / total_threads;
+        let grouped = start + (end - start) / 4 * 4;
+        let (stride, width, radius) = (stride as usize, width as usize, radius as usize);
         unsafe {
-            let div = ((radius * 2) + 1) as usize;
-            let v_mul_value = vdupq_n_f32(1. / ((radius as f32 + 1.) * (radius as f32 + 1.)));
-            let mut xp;
-            let mut sp;
-            let mut stack_start;
-            let mut scratch_buffer = ScratchBuffer::<NeonVectorF32x4, 2048>::new(div);
-            let stacks = scratch_buffer.as_mut_slice();
+            Self::rows::<4>(pixels, stride, width, radius, start..grouped);
+            Self::rows::<1>(pixels, stride, width, radius, grouped..end);
+        }
+    }
 
-            let wm = width - 1;
-            let div = (radius * 2) + 1;
+    /// Advance independent rows together so that the additions of one row
+    /// can run while the previous additions of another are still in flight.
+    ///
+    /// # Safety
+    /// The caller owns the rows in `range`, in whole groups of `R`.
+    #[inline(always)]
+    unsafe fn rows<const R: usize>(
+        pixels: &UnsafeSlice<f32>,
+        stride: usize,
+        width: usize,
+        radius: usize,
+        range: std::ops::Range<usize>,
+    ) {
+        if range.is_empty() || width == 0 {
+            return;
+        }
+        unsafe {
+            let zero = vdupq_n_f32(0.);
+            let side = radius as f32 + 1.;
+            let scale = vdupq_n_f32(1. / (side * side));
+            // As in the vertical pass, only the samples we overwrite need
+            // saving. For a short row we never reach the end of the ring.
+            let mut stack = vec![[zero; R]; (radius + 1).min(width)];
+            for y in range.step_by(R) {
+                let rows: [_; R] = std::array::from_fn(|k| pixels.get_ptr((y + k) * stride));
+                let first = rows.map(|row| load_f32_fast::<CN>(row));
+                stack.fill(first);
+                let mut sums = [zero; R];
+                let mut out = [zero; R];
+                let mut inn = [zero; R];
 
-            let mut src_ptr;
-            let mut dst_ptr;
-
-            let min_y = thread * height as usize / total_threads;
-            let max_y = (thread + 1) * height as usize / total_threads;
-
-            for y in min_y..max_y {
-                let mut sums = vdupq_n_f32(0.);
-                let mut sum_in = vdupq_n_f32(0.);
-                let mut sum_out = vdupq_n_f32(0.);
-
-                src_ptr = stride as usize * y;
-
-                let src_pixel = load_f32_fast::<CN>(pixels.get_ptr(src_ptr));
-
+                // Keep the order of the weighted sum and its fused operations.
                 for i in 0..=radius {
-                    let stack_value = stacks.get_unchecked_mut(i as usize..);
-                    vst1q_f32(stack_value.as_mut_ptr().cast(), src_pixel);
-                    sums = vfmaq_n_f32(sums, src_pixel, (i + 1) as f32);
-                    sum_out = vaddq_f32(sum_out, src_pixel);
+                    for k in 0..R {
+                        sums[k] = vfmaq_n_f32(sums[k], first[k], (i + 1) as f32);
+                        out[k] = vaddq_f32(out[k], first[k]);
+                    }
                 }
-
                 for i in 1..=radius {
-                    if i <= wm {
-                        src_ptr += CN;
+                    let offset = i.min(width - 1) * CN;
+                    for k in 0..R {
+                        let pixel = load_f32_fast::<CN>(rows[k].add(offset));
+                        sums[k] = vfmaq_n_f32(sums[k], pixel, (radius + 1 - i) as f32);
+                        inn[k] = vaddq_f32(inn[k], pixel);
                     }
-                    let stack_ptr = stacks.get_unchecked_mut((i + radius) as usize..);
-                    let src_pixel = load_f32_fast::<CN>(pixels.get_ptr(src_ptr));
-                    vst1q_f32(stack_ptr.as_mut_ptr().cast(), src_pixel);
-                    sums = vfmaq_n_f32(sums, src_pixel, (radius + 1 - i) as f32);
-
-                    sum_in = vaddq_f32(sum_in, src_pixel);
                 }
 
-                sp = radius;
-                xp = radius;
-                if xp > wm {
-                    xp = wm;
+                let last = rows.map(|row| load_f32_fast::<CN>(row.add((width - 1) * CN)));
+                let mut slot = 0;
+                let mut step = |x: usize, wide: bool| {
+                    // The oldest pixel leaves once per step. The next center
+                    // replaces it before that center is overwritten.
+                    let kept = stack.get_unchecked_mut(slot);
+                    for k in 0..R {
+                        let dst = rows[k].add(x * CN);
+                        let blurred = vmulq_f32(sums[k], scale);
+                        let (center, entering) = if wide {
+                            let center = load_f32_fast_wide::<CN>(dst.add(CN));
+                            let entering = load_f32_fast_wide::<CN>(dst.add((radius + 1) * CN));
+                            // RGB writes one extra lane into the next pixel.
+                            // We already have that pixel and write it next.
+                            store_f32_wide::<CN>(dst, blurred);
+                            (center, entering)
+                        } else {
+                            let center = load_f32_fast::<CN>(dst.add(CN));
+                            store_f32::<CN>(dst, blurred);
+                            (center, last[k])
+                        };
+                        sums[k] = vsubq_f32(sums[k], out[k]);
+                        out[k] = vsubq_f32(out[k], kept[k]);
+                        kept[k] = center;
+                        inn[k] = vaddq_f32(inn[k], entering);
+                        sums[k] = vaddq_f32(sums[k], inn[k]);
+                        out[k] = vaddq_f32(out[k], center);
+                        inn[k] = vsubq_f32(inn[k], center);
+                    }
+                    slot = if slot == radius { 0 } else { slot + 1 };
+                };
+                // The last in-bounds entering pixel also starts the clamped
+                // tail, so each wide load has another pixel after it.
+                let tail = width.saturating_sub(radius + 2);
+                for x in 0..tail {
+                    step(x, true);
                 }
-
-                src_ptr = CN * xp as usize + y * stride as usize;
-                dst_ptr = y * stride as usize;
-                for _ in 0..width {
-                    let blurred = vmulq_f32(sums, v_mul_value);
-                    store_f32::<CN>(pixels.get_ptr(dst_ptr), blurred);
-                    dst_ptr += CN;
-
-                    sums = vsubq_f32(sums, sum_out);
-
-                    stack_start = sp + div - radius;
-                    if stack_start >= div {
-                        stack_start -= div;
-                    }
-                    let stack = stacks.get_unchecked_mut(stack_start as usize..);
-
-                    let stack_val = vld1q_f32(stack.as_ptr().cast());
-
-                    sum_out = vsubq_f32(sum_out, stack_val);
-
-                    if xp < wm {
-                        src_ptr += CN;
-                        xp += 1;
-                    }
-
-                    let src_pixel = load_f32_fast::<CN>(pixels.get_ptr(src_ptr));
-                    vst1q_f32(stack.as_mut_ptr().cast(), src_pixel);
-
-                    sum_in = vaddq_f32(sum_in, src_pixel);
-                    sums = vaddq_f32(sums, sum_in);
-
-                    sp += 1;
-                    if sp >= div {
-                        sp = 0;
-                    }
-                    let stack = stacks.get_unchecked(sp as usize..);
-                    let stack_val = vld1q_f32(stack.as_ptr().cast());
-
-                    sum_out = vaddq_f32(sum_out, stack_val);
-                    sum_in = vsubq_f32(sum_in, stack_val);
+                for x in tail..width - 1 {
+                    step(x, false);
+                }
+                for k in 0..R {
+                    store_f32::<CN>(rows[k].add((width - 1) * CN), vmulq_f32(sums[k], scale));
                 }
             }
         }

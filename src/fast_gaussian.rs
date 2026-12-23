@@ -27,7 +27,6 @@
 
 #[cfg(feature = "nightly_f16")]
 use core::f16;
-use num_traits::Float;
 
 use crate::channels_configuration::FastBlurChannels;
 use crate::edge_mode::clamp_edge;
@@ -43,19 +42,21 @@ use crate::neon::fg_horizontal_pass_neon_f16;
 #[cfg(all(target_arch = "aarch64", feature = "neon"))]
 use crate::neon::{fg_horizontal_pass_neon_f32, fg_horizontal_pass_neon_u8};
 use crate::primitives::PrimitiveCast;
+#[cfg(all(target_arch = "aarch64", feature = "neon"))]
+use crate::reciprocal::SHORT_UNSHIFTED;
 #[cfg(any(
     all(target_arch = "aarch64", feature = "neon"),
     all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"),
     all(target_arch = "x86_64", feature = "avx")
 ))]
-use crate::row_simd::Scaled;
+use crate::reciprocal::{FULL, SHORT, SumDivider};
+use crate::reciprocal::{Reciprocal, U16_SIGNED_RADIUS, WideReciprocal};
 #[cfg(any(
+    all(target_arch = "aarch64", feature = "neon"),
     all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"),
     all(target_arch = "x86_64", feature = "avx")
 ))]
-use crate::row_simd::Square;
-#[cfg(all(target_arch = "aarch64", feature = "neon"))]
-use crate::row_simd::SquareWide;
+use crate::row_simd::OverSquare;
 #[cfg(all(
     any(target_arch = "x86_64", target_arch = "x86"),
     feature = "sse",
@@ -72,7 +73,8 @@ use crate::util::{ScratchBuffer, fast_gaussian_ring};
 use crate::wasm32::{fg_horizontal_pass_wasm_u8, fg_vertical_pass_wasm_u8};
 use crate::{AnisotropicRadius, BlurError, BlurImageMut, EdgeMode, EdgeMode2D};
 
-const BASE_RADIUS_I64_CUTOFF: u32 = 180;
+// Only the scalar floating-point paths switch to f64 at this radius.
+const SCALAR_F64_CUTOFF: u32 = 180;
 
 /// The channels of one pixel as running values: a pass keeps one ring of
 /// these, and so reads and writes a pixel of it at once.
@@ -110,21 +112,18 @@ impl<J: 'static + Copy, const CN: usize> Pixel<J, CN> {
     {
         Pixel(self.0.map(|channel| factor * channel))
     }
+}
 
-    /// Writes the channels, each times `weight`, as the pixel at `at`.
+impl<J: Copy, const CN: usize> Pixel<J, CN> {
+    /// Writes the channels, each made a sample by `finish`, as the pixel at
+    /// `at`.
     ///
     /// # Safety
     /// `at` is valid for writing `CN` samples.
     #[inline(always)]
-    pub(crate) unsafe fn write<T, M>(self, at: *mut T, weight: M)
-    where
-        T: 'static + Copy,
-        J: PrimitiveCast<M>,
-        M: Copy + std::ops::Mul<Output = M> + ToStorage<T>,
-    {
+    pub(crate) unsafe fn finish<T, F: FgFinish<T, J>>(self, at: *mut T, finish: F) {
         for (c, &sum) in self.0.iter().enumerate() {
-            let sum: M = sum.cast_();
-            unsafe { at.add(c).write((sum * weight).to_()) }
+            unsafe { at.add(c).write(finish.apply(sum)) }
         }
     }
 }
@@ -186,6 +185,70 @@ macro_rules! impl_margin_call {
     };
 }
 
+/// How a window's sum `J` becomes a sample `T`, the window's weights adding
+/// up to `weights`: `radius²` here, `radius³` in the fast gaussian next.
+///
+/// A float sum is multiplied by one over that. An integer sum starts from
+/// half of it, see [InitialValue], and is divided exactly with the fraction
+/// dropped: one rounding to the nearest, a half going up.
+pub(crate) trait FgFinish<T, J>: Copy {
+    /// Whether the sums start from half of `weights`.
+    const ROUNDS: bool;
+    fn over(weights: u64) -> Self;
+    fn apply(self, sum: J) -> T;
+}
+
+macro_rules! float_fg_finish {
+    ($float:ty) => {
+        impl<T, J> FgFinish<T, J> for $float
+        where
+            T: 'static + Copy,
+            J: 'static + Copy + PrimitiveCast<$float>,
+            $float: ToStorage<T>,
+        {
+            const ROUNDS: bool = false;
+
+            #[inline(always)]
+            fn over(weights: u64) -> $float {
+                (1f64 / weights as f64) as $float
+            }
+
+            #[inline(always)]
+            fn apply(self, sum: J) -> T {
+                let sum: $float = sum.cast_();
+                (sum * self).to_()
+            }
+        }
+    };
+}
+
+float_fg_finish!(f32);
+float_fg_finish!(f64);
+
+macro_rules! integer_fg_finish {
+    ($sample:ty, $sum:ty, $scale:ty, $div:ty) => {
+        impl FgFinish<$sample, $sum> for $scale {
+            const ROUNDS: bool = true;
+
+            /// For weights that add up to 2 at least.
+            #[inline(always)]
+            fn over(weights: u64) -> $scale {
+                <$scale>::new(weights as $div)
+            }
+
+            #[inline(always)]
+            fn apply(self, sum: $sum) -> $sample {
+                self.divide(sum) as $sample
+            }
+        }
+    };
+}
+
+integer_fg_finish!(u8, i32, Reciprocal, u32);
+integer_fg_finish!(u16, i32, Reciprocal, u32);
+integer_fg_finish!(u8, i64, WideReciprocal, u64);
+integer_fg_finish!(u16, i64, WideReciprocal, u64);
+
 pub(crate) trait InitialValue {
     fn get_initial(radius: usize) -> i64;
 }
@@ -236,14 +299,14 @@ fn fg_horizontal_pass<T, J, M, const CN: usize>(
     edge_mode: EdgeMode,
 ) where
     T: PrimitiveCast<J> + InitialValue,
-    J: Default
+    J: 'static
+        + Copy
+        + Default
         + std::ops::Mul<Output = J>
         + std::ops::Sub<Output = J>
-        + std::ops::Add<Output = J>
-        + PrimitiveCast<M>,
-    M: Copy + std::ops::Mul<Output = M> + Float + ToStorage<T>,
+        + std::ops::Add<Output = J>,
+    M: FgFinish<T, J>,
     i32: PrimitiveCast<J>,
-    f64: PrimitiveCast<M>,
     i64: PrimitiveCast<J>,
 {
     // Every pixel of a row waits for the one before it, so one row cannot go
@@ -269,14 +332,14 @@ fn fg_horizontal_rows<T, J, M, const CN: usize, const ROWS: usize>(
     edge_mode: EdgeMode,
 ) where
     T: PrimitiveCast<J> + InitialValue,
-    J: Default
+    J: 'static
+        + Copy
+        + Default
         + std::ops::Mul<Output = J>
         + std::ops::Sub<Output = J>
-        + std::ops::Add<Output = J>
-        + PrimitiveCast<M>,
-    M: Copy + std::ops::Mul<Output = M> + Float + ToStorage<T>,
+        + std::ops::Add<Output = J>,
+    M: FgFinish<T, J>,
     i32: PrimitiveCast<J>,
-    f64: PrimitiveCast<M>,
     i64: PrimitiveCast<J>,
 {
     if from >= to {
@@ -288,7 +351,7 @@ fn fg_horizontal_rows<T, J, M, const CN: usize, const ROWS: usize>(
     let rings = buffers.each_mut().map(|buffer| buffer.as_mut_slice());
     let radius_64 = radius as i64;
     let width_wide = width as i64;
-    let weight: M = (1f64 / (radius as f64 * radius as f64)).cast_();
+    let finish = M::over(radius as u64 * radius as u64);
     let initial: J = T::get_initial(radius as usize).cast_();
     let twos: J = 2i32.cast_();
     let mut y = from as usize;
@@ -304,7 +367,7 @@ fn fg_horizontal_rows<T, J, M, const CN: usize, const ROWS: usize>(
                 let center = (x & mask) as usize;
                 for k in 0..ROWS {
                     unsafe {
-                        sums[k].write(rows[k].add(x as usize * CN), weight);
+                        sums[k].finish(rows[k].add(x as usize * CN), finish);
                         let (leaving, center) = (
                             *rings[k].get_unchecked(leaving),
                             *rings[k].get_unchecked(center),
@@ -337,9 +400,84 @@ fn fg_horizontal_rows<T, J, M, const CN: usize, const ROWS: usize>(
     }
 }
 
+/// The pass of an integer sample at radius 1: the window is the sample alone,
+/// which comes back as it was.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fg_keep<T>(
+    _: &UnsafeSlice<T>,
+    _: u32,
+    _: u32,
+    _: u32,
+    _: u32,
+    _: u32,
+    _: u32,
+    _: EdgeMode,
+) {
+}
+
+type HorizontalKernel<T> = fn(&UnsafeSlice<T>, u32, u32, u32, u32, u32, u32, EdgeMode);
+
+/// A horizontal kernel and how it handles reads past the right edge.
+/// Kernels that preserve their own input can process all rows in one call.
+pub(crate) struct HorizontalPass<T> {
+    pub(crate) kernel: HorizontalKernel<T>,
+    repair: bool,
+}
+
+impl<T: Copy + Default> HorizontalPass<T> {
+    pub(crate) fn direct(kernel: HorizontalKernel<T>) -> Self {
+        Self {
+            kernel,
+            repair: false,
+        }
+    }
+
+    pub(crate) fn repair_tail(kernel: HorizontalKernel<T>) -> Self {
+        Self {
+            kernel,
+            repair: true,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run<const CN: usize>(
+        &self,
+        reach: Reach,
+        bytes: &UnsafeSlice<T>,
+        stride: u32,
+        width: u32,
+        height: u32,
+        radius: u32,
+        start: u32,
+        end: u32,
+        edge_mode: EdgeMode,
+    ) {
+        if self.repair && reads_far_side(edge_mode) {
+            fg_horizontal_far_side::<T, CN>(
+                self.kernel,
+                reach,
+                bytes,
+                stride,
+                width,
+                height,
+                radius,
+                start,
+                end,
+                edge_mode,
+            );
+        } else {
+            (self.kernel)(bytes, stride, width, height, radius, start, end, edge_mode);
+        }
+    }
+}
+
 trait FastGaussianDispatchProvider<T> {
+    /// The vertical pass for a radius. `far_side` is set for an edge rule
+    /// that reads rows from the far side of the image, which only the
+    /// passes of `fast_gaussian_rows` keep as they were.
     fn get_vertical<const CN: usize>(
         radius: u32,
+        far_side: bool,
     ) -> fn(
         bytes: &UnsafeSlice<T>,
         stride: u32,
@@ -350,92 +488,109 @@ trait FastGaussianDispatchProvider<T> {
         end: u32,
         EdgeMode,
     );
-    fn get_horizontal<const CN: usize>(
-        radius: u32,
-    ) -> fn(&UnsafeSlice<T>, u32, u32, u32, u32, u32, u32, EdgeMode);
+    fn get_horizontal<const CN: usize>(radius: u32) -> HorizontalPass<T>;
+}
+
+// The AVX2 horizontal kernels pack two four-lane pixels into each vector.
+// With one channel per pixel, SSE4.1 avoids packing and extracting mostly
+// unused lanes. The vertical pass can still use every AVX2 lane.
+#[cfg(all(target_arch = "x86_64", feature = "avx"))]
+fn use_avx_horizontal<const CN: usize>() -> bool {
+    (CN != 1 || !cfg!(feature = "sse")) && std::arch::is_x86_feature_detected!("avx2")
 }
 
 impl FastGaussianDispatchProvider<u16> for u16 {
     fn get_vertical<const CN: usize>(
         radius: u32,
+        _far_side: bool,
     ) -> fn(&UnsafeSlice<u16>, u32, u32, u32, u32, u32, u32, EdgeMode) {
+        if radius == 1 {
+            return fg_keep::<u16>;
+        }
         #[cfg(all(target_arch = "aarch64", feature = "neon"))]
         {
             use crate::neon::Neon;
-            if BASE_RADIUS_I64_CUTOFF > radius {
-                return fg_vertical_rows::<u16, FgInt<u16, Neon, Scaled<SquareWide>>, CN>;
+            use crate::reciprocal::UNSIGNED;
+            if radius > U16_SIGNED_RADIUS {
+                fg_vertical_rows::<u16, FgInt<u16, Neon, OverSquare<65535, UNSIGNED>>, CN>
+            } else if SumDivider::for_window(radius * radius, 65535).has_high {
+                fg_vertical_rows::<u16, FgInt<u16, Neon, OverSquare<65535, SHORT>>, CN>
+            } else {
+                fg_vertical_rows::<u16, FgInt<u16, Neon, OverSquare<65535, FULL>>, CN>
             }
         }
         #[cfg(all(target_arch = "x86_64", feature = "avx"))]
         {
             let has_avx = std::arch::is_x86_feature_detected!("avx2");
-            if has_avx && BASE_RADIUS_I64_CUTOFF > radius {
+            if has_avx {
                 use crate::avx::Avx2;
-                return fg_vertical_rows::<u16, FgInt<u16, Avx2, Scaled<Square>>, CN>;
+                return fg_vertical_rows::<u16, FgInt<u16, Avx2, OverSquare<65535, FULL>>, CN>;
             }
         }
         #[cfg(all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"))]
         {
             let is_sse_available = std::arch::is_x86_feature_detected!("sse4.1");
-            if is_sse_available && BASE_RADIUS_I64_CUTOFF > radius {
+            if is_sse_available {
                 use crate::sse::Sse41;
-                return fg_vertical_rows::<u16, FgInt<u16, Sse41, Scaled<Square>>, CN>;
+                return fg_vertical_rows::<u16, FgInt<u16, Sse41, OverSquare<65535, FULL>>, CN>;
             }
         }
-        if BASE_RADIUS_I64_CUTOFF > radius {
-            fg_vertical_rows::<u16, FgScalar<u16, i32, f32>, CN>
+        #[cfg(not(all(target_arch = "aarch64", feature = "neon")))]
+        if radius <= U16_SIGNED_RADIUS {
+            fg_vertical_rows::<u16, FgScalar<u16, i32, Reciprocal>, CN>
         } else {
-            fg_vertical_rows::<u16, FgScalar<u16, i64, f64>, CN>
+            fg_vertical_rows::<u16, FgScalar<u16, i64, WideReciprocal>, CN>
         }
     }
 
-    fn get_horizontal<const CN: usize>(
-        radius: u32,
-    ) -> fn(&UnsafeSlice<u16>, u32, u32, u32, u32, u32, u32, EdgeMode) {
+    fn get_horizontal<const CN: usize>(radius: u32) -> HorizontalPass<u16> {
+        if radius == 1 {
+            return HorizontalPass::direct(fg_keep::<u16>);
+        }
         #[cfg(all(target_arch = "aarch64", feature = "neon"))]
         {
-            if BASE_RADIUS_I64_CUTOFF > radius {
-                use crate::neon::fg_horizontal_pass_neon_u16;
-                return fg_horizontal_pass_neon_u16::<CN>;
-            }
+            use crate::neon::fg_horizontal_pass_neon_u16;
+            HorizontalPass::repair_tail(fg_horizontal_pass_neon_u16::<CN>)
         }
         #[cfg(all(target_arch = "x86_64", feature = "avx"))]
         {
-            let has_avx = std::arch::is_x86_feature_detected!("avx2");
-            if has_avx && BASE_RADIUS_I64_CUTOFF > radius {
+            if use_avx_horizontal::<CN>() {
                 use crate::avx::fg_horizontal_pass_avx_u16;
-                return fg_horizontal_pass_avx_u16::<CN>;
+                return HorizontalPass::repair_tail(fg_horizontal_pass_avx_u16::<CN>);
             }
         }
         #[cfg(all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"))]
         {
             let is_sse_available = std::arch::is_x86_feature_detected!("sse4.1");
-            if is_sse_available && BASE_RADIUS_I64_CUTOFF > radius {
+            if is_sse_available {
                 use crate::sse::fg_horizontal_pass_sse_u16;
-                return fg_horizontal_pass_sse_u16::<CN>;
+                return HorizontalPass::repair_tail(fg_horizontal_pass_sse_u16::<CN>);
             }
         }
-        if BASE_RADIUS_I64_CUTOFF > radius {
-            fg_horizontal_pass::<u16, i32, f32, CN>
+        #[cfg(not(all(target_arch = "aarch64", feature = "neon")))]
+        HorizontalPass::repair_tail(if radius <= U16_SIGNED_RADIUS {
+            fg_horizontal_pass::<u16, i32, Reciprocal, CN>
         } else {
-            fg_horizontal_pass::<u16, i64, f64, CN>
-        }
+            fg_horizontal_pass::<u16, i64, WideReciprocal, CN>
+        })
     }
 }
 
+// The largest biased sum is 255 * 319² + floor(319² / 2) = 25,999,935.
+// Both accumulators fit i32, and 2 * 319 samples fit the 1024-slot rings.
 impl FastGaussianDispatchProvider<u8> for u8 {
     fn get_vertical<const CN: usize>(
         radius: u32,
+        _far_side: bool,
     ) -> fn(&UnsafeSlice<u8>, u32, u32, u32, u32, u32, u32, EdgeMode) {
+        if radius == 1 {
+            return fg_keep::<u8>;
+        }
         let mut _dispatcher_vertical: fn(&UnsafeSlice<u8>, u32, u32, u32, u32, u32, u32, EdgeMode) =
-            if BASE_RADIUS_I64_CUTOFF > radius {
-                fg_vertical_rows::<u8, FgScalar<u8, i32, f32>, CN>
-            } else {
-                fg_vertical_rows::<u8, FgScalar<u8, i64, f64>, CN>
-            };
+            fg_vertical_rows::<u8, FgScalar<u8, i32, Reciprocal>, CN>;
         #[cfg(all(target_arch = "aarch64", feature = "sve"))]
         {
-            if std::arch::is_aarch64_feature_detected!("sve2") {
+            if !_far_side && std::arch::is_aarch64_feature_detected!("sve2") {
                 use crate::sve::fg_vertical_pass_neon_u8_sve;
                 return fg_vertical_pass_neon_u8_sve::<CN>;
             }
@@ -443,114 +598,93 @@ impl FastGaussianDispatchProvider<u8> for u8 {
         #[cfg(all(target_arch = "aarch64", feature = "neon"))]
         {
             use crate::neon::Neon;
-            if BASE_RADIUS_I64_CUTOFF > radius {
-                _dispatcher_vertical = if radius <= FG_NARROW_RADIUS {
-                    fg_vertical_rows::<u8, FgU8Narrow<Neon, Scaled<SquareWide>>, CN>
-                } else {
-                    fg_vertical_rows::<u8, FgInt<u8, Neon, Scaled<SquareWide>>, CN>
-                };
-                #[cfg(feature = "rdm")]
-                {
-                    if std::arch::is_aarch64_feature_detected!("rdm") {
-                        use crate::neon::Q31;
-                        _dispatcher_vertical = if radius <= FG_NARROW_RADIUS {
-                            fg_vertical_rows::<u8, FgU8Narrow<Neon, Q31<2>>, CN>
-                        } else {
-                            fg_vertical_rows::<u8, FgInt<u8, Neon, Q31<2>>, CN>
-                        };
-                    }
-                }
-            }
+            // bytes always have the short multiply, the small radii
+            // without its shift
+            let unshifted = SumDivider::for_window(radius * radius, 255).high_shift == 0;
+            _dispatcher_vertical = if radius > FG_NARROW_RADIUS {
+                fg_vertical_rows::<u8, FgInt<u8, Neon, OverSquare<255, SHORT>>, CN>
+            } else if unshifted {
+                fg_vertical_rows::<u8, FgU8Narrow<Neon, OverSquare<255, SHORT_UNSHIFTED>>, CN>
+            } else {
+                fg_vertical_rows::<u8, FgU8Narrow<Neon, OverSquare<255, SHORT>>, CN>
+            };
         }
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
-            if BASE_RADIUS_I64_CUTOFF > radius {
+            if !_far_side {
                 _dispatcher_vertical = fg_vertical_pass_wasm_u8::<CN>;
             }
         }
         #[cfg(all(target_arch = "x86_64", feature = "avx"))]
         {
             let has_avx = std::arch::is_x86_feature_detected!("avx2");
-            if has_avx && BASE_RADIUS_I64_CUTOFF > radius {
+            if has_avx {
                 use crate::avx::Avx2;
-                return if radius <= FG_NARROW_RADIUS {
-                    fg_vertical_rows::<u8, FgU8Narrow<Avx2, Scaled<Square>>, CN>
+                // the float multiply while it is exact, which covers the
+                // narrow kernel's radii
+                let float = SumDivider::for_window(radius * radius, 255).has_float;
+                return if radius <= FG_NARROW_RADIUS && float {
+                    fg_vertical_rows::<u8, FgU8Narrow<Avx2, OverSquare<255, SHORT>>, CN>
+                } else if float {
+                    fg_vertical_rows::<u8, FgInt<u8, Avx2, OverSquare<255, SHORT>>, CN>
                 } else {
-                    fg_vertical_rows::<u8, FgInt<u8, Avx2, Scaled<Square>>, CN>
+                    fg_vertical_rows::<u8, FgInt<u8, Avx2, OverSquare<255, FULL>>, CN>
                 };
             }
         }
         #[cfg(all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"))]
         {
             let is_sse_available = std::arch::is_x86_feature_detected!("sse4.1");
-            if is_sse_available && BASE_RADIUS_I64_CUTOFF > radius {
+            if is_sse_available {
                 use crate::sse::Sse41;
-                _dispatcher_vertical = if radius <= FG_NARROW_RADIUS {
-                    fg_vertical_rows::<u8, FgU8Narrow<Sse41, Scaled<Square>>, CN>
+                // the float multiply while it is exact, which covers the
+                // narrow kernel's radii
+                let float = SumDivider::for_window(radius * radius, 255).has_float;
+                _dispatcher_vertical = if radius <= FG_NARROW_RADIUS && float {
+                    fg_vertical_rows::<u8, FgU8Narrow<Sse41, OverSquare<255, SHORT>>, CN>
+                } else if float {
+                    fg_vertical_rows::<u8, FgInt<u8, Sse41, OverSquare<255, SHORT>>, CN>
                 } else {
-                    fg_vertical_rows::<u8, FgInt<u8, Sse41, Scaled<Square>>, CN>
+                    fg_vertical_rows::<u8, FgInt<u8, Sse41, OverSquare<255, FULL>>, CN>
                 };
             }
         }
         _dispatcher_vertical
     }
 
-    fn get_horizontal<const CN: usize>(
-        radius: u32,
-    ) -> fn(&UnsafeSlice<u8>, u32, u32, u32, u32, u32, u32, EdgeMode) {
-        let mut _dispatcher_horizontal: fn(
-            &UnsafeSlice<u8>,
-            u32,
-            u32,
-            u32,
-            u32,
-            u32,
-            u32,
-            EdgeMode,
-        ) = if BASE_RADIUS_I64_CUTOFF > radius {
-            fg_horizontal_pass::<u8, i32, f32, CN>
-        } else {
-            fg_horizontal_pass::<u8, i64, f64, CN>
-        };
+    fn get_horizontal<const CN: usize>(radius: u32) -> HorizontalPass<u8> {
+        if radius == 1 {
+            return HorizontalPass::direct(fg_keep::<u8>);
+        }
+        let mut _dispatcher_horizontal =
+            HorizontalPass::repair_tail(fg_horizontal_pass::<u8, i32, Reciprocal, CN>);
         #[cfg(all(target_arch = "aarch64", feature = "sve"))]
         {
             if std::arch::is_aarch64_feature_detected!("sve2") {
                 use crate::sve::fg_horizontal_pass_neon_u8_sve;
-                return fg_horizontal_pass_neon_u8_sve::<CN>;
+                return HorizontalPass::repair_tail(fg_horizontal_pass_neon_u8_sve::<CN>);
             }
         }
         #[cfg(all(target_arch = "aarch64", feature = "neon"))]
         {
-            if BASE_RADIUS_I64_CUTOFF > radius {
-                _dispatcher_horizontal = fg_horizontal_pass_neon_u8::<CN>;
-                #[cfg(feature = "rdm")]
-                {
-                    if std::arch::is_aarch64_feature_detected!("rdm") {
-                        use crate::neon::fg_horizontal_pass_neon_u8_rdm;
-                        _dispatcher_horizontal = fg_horizontal_pass_neon_u8_rdm::<CN>;
-                    }
-                }
-            }
+            _dispatcher_horizontal = HorizontalPass::direct(fg_horizontal_pass_neon_u8::<CN>);
         }
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
-            if BASE_RADIUS_I64_CUTOFF > radius {
-                _dispatcher_horizontal = fg_horizontal_pass_wasm_u8::<CN>;
-            }
+            _dispatcher_horizontal = HorizontalPass::repair_tail(fg_horizontal_pass_wasm_u8::<CN>);
         }
         #[cfg(all(target_arch = "x86_64", feature = "avx"))]
         {
-            let has_avx = std::arch::is_x86_feature_detected!("avx2");
-            if has_avx && BASE_RADIUS_I64_CUTOFF > radius {
+            if use_avx_horizontal::<CN>() {
                 use crate::avx::fg_horizontal_pass_sse_u8;
-                return fg_horizontal_pass_sse_u8::<CN>;
+                return HorizontalPass::direct(fg_horizontal_pass_sse_u8::<CN>);
             }
         }
         #[cfg(all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"))]
         {
             let is_sse_available = std::arch::is_x86_feature_detected!("sse4.1");
-            if is_sse_available && BASE_RADIUS_I64_CUTOFF > radius {
-                _dispatcher_horizontal = fg_horizontal_pass_sse_u8::<CN>;
+            if is_sse_available {
+                _dispatcher_horizontal = HorizontalPass::direct(fg_horizontal_pass_sse_u8::<CN>);
             }
         }
         _dispatcher_horizontal
@@ -560,6 +694,7 @@ impl FastGaussianDispatchProvider<u8> for u8 {
 impl FastGaussianDispatchProvider<f32> for f32 {
     fn get_vertical<const CN: usize>(
         radius: u32,
+        _far_side: bool,
     ) -> fn(&UnsafeSlice<f32>, u32, u32, u32, u32, u32, u32, EdgeMode) {
         let mut _dispatcher_vertical: fn(
             &UnsafeSlice<f32>,
@@ -570,7 +705,7 @@ impl FastGaussianDispatchProvider<f32> for f32 {
             u32,
             u32,
             EdgeMode,
-        ) = if BASE_RADIUS_I64_CUTOFF > radius {
+        ) = if SCALAR_F64_CUTOFF > radius {
             fg_vertical_rows::<f32, FgScalar<f32, f32, f32>, CN>
         } else {
             fg_vertical_rows::<f32, FgScalar<f32, f64, f64>, CN>
@@ -607,19 +742,8 @@ impl FastGaussianDispatchProvider<f32> for f32 {
         _dispatcher_vertical
     }
 
-    fn get_horizontal<const CN: usize>(
-        radius: u32,
-    ) -> fn(&UnsafeSlice<f32>, u32, u32, u32, u32, u32, u32, EdgeMode) {
-        let mut _dispatcher_horizontal: fn(
-            &UnsafeSlice<f32>,
-            u32,
-            u32,
-            u32,
-            u32,
-            u32,
-            u32,
-            EdgeMode,
-        ) = if BASE_RADIUS_I64_CUTOFF > radius {
+    fn get_horizontal<const CN: usize>(radius: u32) -> HorizontalPass<f32> {
+        let mut _dispatcher_horizontal: HorizontalKernel<f32> = if SCALAR_F64_CUTOFF > radius {
             fg_horizontal_pass::<f32, f32, f32, CN>
         } else {
             fg_horizontal_pass::<f32, f64, f64, CN>
@@ -629,7 +753,7 @@ impl FastGaussianDispatchProvider<f32> for f32 {
             let has_avx = std::arch::is_x86_feature_detected!("avx2");
             if has_avx {
                 use crate::avx::fg_horizontal_pass_avx_f32;
-                return fg_horizontal_pass_avx_f32::<CN>;
+                return HorizontalPass::repair_tail(fg_horizontal_pass_avx_f32::<CN>);
             }
         }
         #[cfg(all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"))]
@@ -643,7 +767,7 @@ impl FastGaussianDispatchProvider<f32> for f32 {
         {
             _dispatcher_horizontal = fg_horizontal_pass_neon_f32::<CN>;
         }
-        _dispatcher_horizontal
+        HorizontalPass::repair_tail(_dispatcher_horizontal)
     }
 }
 
@@ -651,6 +775,7 @@ impl FastGaussianDispatchProvider<f32> for f32 {
 impl FastGaussianDispatchProvider<f16> for f16 {
     fn get_vertical<const CN: usize>(
         radius: u32,
+        _far_side: bool,
     ) -> fn(&UnsafeSlice<f16>, u32, u32, u32, u32, u32, u32, EdgeMode) {
         let mut _dispatcher_vertical: fn(
             &UnsafeSlice<f16>,
@@ -661,7 +786,7 @@ impl FastGaussianDispatchProvider<f16> for f16 {
             u32,
             u32,
             EdgeMode,
-        ) = if BASE_RADIUS_I64_CUTOFF > radius {
+        ) = if SCALAR_F64_CUTOFF > radius {
             fg_vertical_rows::<f16, FgScalar<f16, f32, f32>, CN>
         } else {
             fg_vertical_rows::<f16, FgScalar<f16, f64, f64>, CN>
@@ -683,19 +808,8 @@ impl FastGaussianDispatchProvider<f16> for f16 {
         _dispatcher_vertical
     }
 
-    fn get_horizontal<const CN: usize>(
-        radius: u32,
-    ) -> fn(&UnsafeSlice<f16>, u32, u32, u32, u32, u32, u32, EdgeMode) {
-        let mut _dispatcher_horizontal: fn(
-            &UnsafeSlice<f16>,
-            u32,
-            u32,
-            u32,
-            u32,
-            u32,
-            u32,
-            EdgeMode,
-        ) = if BASE_RADIUS_I64_CUTOFF > radius {
+    fn get_horizontal<const CN: usize>(radius: u32) -> HorizontalPass<f16> {
+        let mut _dispatcher_horizontal: HorizontalKernel<f16> = if SCALAR_F64_CUTOFF > radius {
             fg_horizontal_pass::<f16, f32, f32, CN>
         } else {
             fg_horizontal_pass::<f16, f64, f64, CN>
@@ -712,7 +826,227 @@ impl FastGaussianDispatchProvider<f16> for f16 {
                 _dispatcher_horizontal = fg_horizontal_pass_sse_f16::<CN>;
             }
         }
-        _dispatcher_horizontal
+        HorizontalPass::repair_tail(_dispatcher_horizontal)
+    }
+}
+
+/// Whether an edge rule takes what lies past an edge from the far side of the
+/// image or from further in, and not from the edge itself.
+///
+/// A pass works in place and takes in the sample `radius` ahead of the one it
+/// writes. Past the end of a line the clamping rule makes that the last
+/// sample, which is written last. The other rules make it a sample the pass
+/// has already written, and it must be read as it was.
+pub(crate) fn reads_far_side(edge_mode: EdgeMode) -> bool {
+    !matches!(edge_mode, EdgeMode::Clamp | EdgeMode::Constant)
+}
+
+/// Rows that the horizontal passes for the far side rules take at a time:
+/// whole groups of the 4, 5 or 6 rows that the kernels blur together.
+const FAR_SIDE_ROWS: usize = 60;
+
+/// Bytes of padded rows that [fg_horizontal_padded] may hold.
+const PADDED_ROWS_BUDGET: usize = 1 << 23;
+
+/// How far the windows of a horizontal pass go, in pixels.
+#[derive(Clone, Copy)]
+pub(crate) struct Reach {
+    /// What a window takes in past the end of a row, at most, and before its
+    /// start. No more than this many pixels at the end of a row have a
+    /// window that goes past it.
+    pub(crate) past: usize,
+    /// The pixels at the end of a row that hold those and all that their
+    /// windows take in before them.
+    pub(crate) inside: usize,
+}
+
+impl Reach {
+    /// Of the fast gaussian: a window is the `radius - 1` pixels on each side.
+    fn of_fast_gaussian(radius: u32) -> Reach {
+        Reach {
+            past: radius as usize,
+            inside: 2 * radius as usize,
+        }
+    }
+}
+
+/// The horizontal pass `pass` over rows `start..end` for an edge rule that
+/// [reads the far side](reads_far_side).
+///
+/// A pass in place is right for every pixel but the last `reach.past` of a
+/// row, at most: only those have a window that reaches past the end, where
+/// the rule leads to what the pass has written. So the end of each row is
+/// kept before the pass, `reach.inside` pixels and the `reach.past` that the
+/// rule puts after them; those are blurred apart with the clamping rule,
+/// whose reach stays off the pixels taken from them, and the last
+/// `reach.past` pixels of the row are taken from there. On integers that is
+/// the kernel exactly. On floats the end of a row is summed afresh, without
+/// what the running sums of the row have gathered.
+///
+/// A row shorter than `reach.inside` is blurred on a padded copy of all of it.
+#[allow(clippy::too_many_arguments)]
+fn fg_horizontal_far_side<T: Copy + Default, const CN: usize>(
+    pass: HorizontalKernel<T>,
+    reach: Reach,
+    bytes: &UnsafeSlice<T>,
+    stride: u32,
+    width: u32,
+    height: u32,
+    radius: u32,
+    start: u32,
+    end: u32,
+    edge_mode: EdgeMode,
+) {
+    let (w, Reach { past, inside }) = (width as usize, reach);
+    let end = end.min(height);
+    if w == 0 || start >= end {
+        return;
+    }
+    if w < inside {
+        return fg_horizontal_padded::<T, CN>(
+            pass, past, bytes, stride, width, height, radius, start, end, edge_mode,
+        );
+    }
+    let row_len = (inside + past) * CN;
+    let rows = FAR_SIDE_ROWS.min((end - start) as usize);
+    // the pixel that each one after the end of a row stands for
+    let sources: Vec<usize> = (width as i64..(width as usize + past) as i64)
+        .map(|x| clamp_edge!(edge_mode, x, 0i64, width as i64) * CN)
+        .collect();
+    let mut ends = vec![T::default(); rows * row_len];
+    let (mut y, end) = (start as usize, end as usize);
+    while y < end {
+        let n = rows.min(end - y);
+        for (k, kept) in ends.chunks_exact_mut(row_len).take(n).enumerate() {
+            // SAFETY: a row of the image, and rows `start..end` are this
+            // call's alone.
+            let row = unsafe {
+                std::slice::from_raw_parts(
+                    bytes.get_ptr((y + k) * stride as usize).cast_const(),
+                    w * CN,
+                )
+            };
+            let (within, after) = kept.split_at_mut(inside * CN);
+            within.copy_from_slice(&row[(w - inside) * CN..]);
+            for (pixel, &source) in after.as_chunks_mut::<CN>().0.iter_mut().zip(&sources) {
+                pixel.copy_from_slice(&row[source..source + CN]);
+            }
+        }
+        pass(
+            bytes,
+            stride,
+            width,
+            height,
+            radius,
+            y as u32,
+            (y + n) as u32,
+            edge_mode,
+        );
+        pass(
+            &UnsafeSlice::new(&mut ends[..n * row_len]),
+            row_len as u32,
+            (inside + past) as u32,
+            n as u32,
+            radius,
+            0,
+            n as u32,
+            EdgeMode::Clamp,
+        );
+        for (k, kept) in ends.chunks_exact(row_len).take(n).enumerate() {
+            // SAFETY: the last `past` pixels of a row that is this call's
+            // alone, and nothing else reads them meanwhile.
+            let last = unsafe {
+                std::slice::from_raw_parts_mut(
+                    bytes.get_ptr((y + k) * stride as usize + (w - past) * CN),
+                    past * CN,
+                )
+            };
+            last.copy_from_slice(&kept[(inside - past) * CN..inside * CN]);
+        }
+        y += n;
+    }
+}
+
+/// The horizontal pass `pass` over rows `start..end` for an edge rule that
+/// [reads the far side](reads_far_side), for rows too short for
+/// [fg_horizontal_far_side].
+///
+/// Rows are copied out a few at a time, with `pad` pixels on each side
+/// that the rule gives, blurred there with the clamping rule, whose reach
+/// stays inside the padding, and the middle is copied back. The window of
+/// every pixel then holds what the rule says, as it was before the pass.
+#[allow(clippy::too_many_arguments)]
+fn fg_horizontal_padded<T: Copy + Default, const CN: usize>(
+    pass: HorizontalKernel<T>,
+    pad: usize,
+    bytes: &UnsafeSlice<T>,
+    stride: u32,
+    width: u32,
+    height: u32,
+    radius: u32,
+    start: u32,
+    end: u32,
+    edge_mode: EdgeMode,
+) {
+    let w = width as usize;
+    let end = end.min(height);
+    if w == 0 || start >= end {
+        return;
+    }
+    let padded = w + 2 * pad;
+    let Ok(row_len) = u32::try_from(padded as u64 * CN as u64) else {
+        // a row that no pass can address: as the pass has it
+        return pass(bytes, stride, width, height, radius, start, end, edge_mode);
+    };
+    let row_len = row_len as usize;
+    let rows = (PADDED_ROWS_BUDGET / (row_len * size_of::<T>()))
+        .clamp(1, FAR_SIDE_ROWS)
+        .min((end - start) as usize);
+    // the pixel that each one of the padding stands for, left side then right
+    let (near, far) = (-(pad as i64)..0, width as i64..width as i64 + pad as i64);
+    let sources: Vec<usize> = near
+        .chain(far)
+        .map(|x| clamp_edge!(edge_mode, x, 0i64, width as i64) * CN)
+        .collect();
+    let mut work = vec![T::default(); rows * row_len];
+    let (mut y, end) = (start as usize, end as usize);
+    while y < end {
+        let n = rows.min(end - y);
+        for (k, padded_row) in work.chunks_exact_mut(row_len).take(n).enumerate() {
+            // SAFETY: a row of the image, and rows `start..end` are this
+            // call's alone.
+            let row = unsafe {
+                std::slice::from_raw_parts(
+                    bytes.get_ptr((y + k) * stride as usize).cast_const(),
+                    w * CN,
+                )
+            };
+            let (left, rest) = padded_row.split_at_mut(pad * CN);
+            let (middle, right) = rest.split_at_mut(w * CN);
+            middle.copy_from_slice(row);
+            let (left, right) = (left.as_chunks_mut::<CN>().0, right.as_chunks_mut::<CN>().0);
+            for (pixel, &source) in left.iter_mut().chain(right).zip(&sources) {
+                pixel.copy_from_slice(&row[source..source + CN]);
+            }
+        }
+        pass(
+            &UnsafeSlice::new(&mut work[..n * row_len]),
+            row_len as u32,
+            padded as u32,
+            n as u32,
+            radius,
+            0,
+            n as u32,
+            EdgeMode::Clamp,
+        );
+        for (k, padded_row) in work.chunks_exact(row_len).take(n).enumerate() {
+            // SAFETY: as above, and nothing else reads the row meanwhile.
+            let row = unsafe {
+                std::slice::from_raw_parts_mut(bytes.get_ptr((y + k) * stride as usize), w * CN)
+            };
+            row.copy_from_slice(&padded_row[pad * CN..][..w * CN]);
+        }
+        y += n;
     }
 }
 
@@ -742,79 +1076,73 @@ fn fast_gaussian_impl<
     f32: PrimitiveCast<T> + ToStorage<T>,
     f64: PrimitiveCast<T> + ToStorage<T>,
 {
+    // A radius of one has exactly one tap. Running that recurrence in
+    // floating point can introduce rounding error on an identity axis.
+    if radius.x_axis == 1 && radius.y_axis == 1 {
+        return;
+    }
     let unsafe_image = UnsafeSlice::new(bytes);
     let thread_count = threading_policy.thread_count(width, height) as u32;
-    let mut _dispatcher_vertical: fn(
-        bytes: &UnsafeSlice<T>,
-        stride: u32,
-        width: u32,
-        height: u32,
-        radius: u32,
-        start: u32,
-        end: u32,
-        EdgeMode,
-    ) = T::get_vertical::<CN>(radius.y_axis);
-    let mut _dispatcher_horizontal: fn(&UnsafeSlice<T>, u32, u32, u32, u32, u32, u32, EdgeMode) =
-        T::get_horizontal::<CN>(radius.x_axis);
     let pool = novtb::ThreadPool::new(thread_count as usize);
-    pool.parallel_for(|thread_index| {
-        let segment_size = width as usize / thread_count as usize;
+    if radius.y_axis > 1 {
+        let vertical = T::get_vertical::<CN>(radius.y_axis, reads_far_side(edge_modes.vertical));
+        pool.parallel_for(|thread_index| {
+            let segment_size = width as usize / thread_count as usize;
 
-        let start_x = thread_index * segment_size;
-        let mut end_x = (thread_index + 1) * segment_size;
-        if thread_index == thread_count as usize - 1 {
-            end_x = width as usize;
-        }
-        _dispatcher_vertical(
-            &unsafe_image,
-            stride,
-            width,
-            height,
-            radius.y_axis,
-            start_x as u32,
-            end_x as u32,
-            edge_modes.vertical,
-        );
-    });
-    pool.parallel_for(|thread_index| {
-        let segment_size = height / thread_count;
+            let start_x = thread_index * segment_size;
+            let mut end_x = (thread_index + 1) * segment_size;
+            if thread_index == thread_count as usize - 1 {
+                end_x = width as usize;
+            }
+            vertical(
+                &unsafe_image,
+                stride,
+                width,
+                height,
+                radius.y_axis,
+                start_x as u32,
+                end_x as u32,
+                edge_modes.vertical,
+            );
+        });
+    }
+    if radius.x_axis > 1 {
+        let horizontal = T::get_horizontal::<CN>(radius.x_axis);
+        pool.parallel_for(|thread_index| {
+            let segment_size = height / thread_count;
 
-        let start_y = thread_index as u32 * segment_size;
-        let mut end_y = (thread_index as u32 + 1) * segment_size;
-        if thread_index as u32 == thread_count - 1 {
-            end_y = height;
-        }
-        _dispatcher_horizontal(
-            &unsafe_image,
-            stride,
-            width,
-            height,
-            radius.x_axis,
-            start_y,
-            end_y,
-            edge_modes.horizontal,
-        );
-    });
+            let start_y = thread_index as u32 * segment_size;
+            let mut end_y = (thread_index as u32 + 1) * segment_size;
+            if thread_index as u32 == thread_count - 1 {
+                end_y = height;
+            }
+            horizontal.run::<CN>(
+                Reach::of_fast_gaussian(radius.x_axis),
+                &unsafe_image,
+                stride,
+                width,
+                height,
+                radius.x_axis,
+                start_y,
+                end_y,
+                edge_modes.horizontal,
+            );
+        });
+    }
 }
 
-/// Performs gaussian approximation on the image.
+/// Approximates a Gaussian blur in place on a `u8` image.
 ///
-/// Fast gaussian approximation for u8 image, limited to 319 radius, sometimes on the very bright images may start ringing on a very large radius.
-/// Approximation based on binomial filter. Algorithm is close to stack blur with better results and a little slower speed
-/// Results better than in stack blur however this a little slower.
-/// This is a very fast approximation using i32 accumulator size with radius less that *BASE_RADIUS_I64_CUTOFF*,
-/// after it to avoid overflowing fallback to i64 accumulator will be used with some computational slowdown with factor ~2.
-/// O(1) complexity.
+/// The vertical and horizontal passes each use a triangular kernel and round
+/// to the nearest integer, with ties rounded up.
+/// Each radius is clamped to 1 through 319. A radius of one leaves that axis unchanged.
 ///
-/// # Arguments
+/// After setup, the running sums take constant time per output sample.
+/// [EdgeMode::Constant] uses the same edge pixels as [EdgeMode::Clamp].
 ///
-/// * `image` - Image to work in place, see [BlurImageMut] for more info.
-/// * `radius` - Radius more than 319 is not supported. To use larger radius convert image to f32 and use function for f32.
-/// * `threading_policy` - Threads usage policy.
-/// * `edge_mode` - Edge handling mode, *Kernel clip* is not supported!
+/// # Errors
 ///
-/// # Panics
-/// Panic is stride/width/height/channel configuration do not match provided
+/// Returns a [BlurError] if the image layout is invalid.
 pub fn fast_gaussian(
     image: &mut BlurImageMut<u8>,
     radius: AnisotropicRadius,
@@ -841,20 +1169,18 @@ pub fn fast_gaussian(
     Ok(())
 }
 
-/// Performs gaussian approximation on the image.
+/// Approximates a Gaussian blur in place on a `u16` image.
 ///
-/// Fast gaussian approximation for u16 image, limited to 319 radius, sometimes on the very bright images may start ringing on a very large radius.
-/// Approximation based on binomial filter. Algorithm is close to stack blur with better results and a little slower speed.
-/// O(1) complexity.
+/// The vertical and horizontal passes each use a triangular kernel and round
+/// to the nearest integer, with ties rounded up.
+/// Each radius is clamped to 1 through 255. A radius of one leaves that axis unchanged.
 ///
-/// # Arguments
+/// After setup, the running sums take constant time per output sample.
+/// [EdgeMode::Constant] uses the same edge pixels as [EdgeMode::Clamp].
 ///
-/// * `image` - Image to work in place, see [BlurImageMut] for more info.
-/// * `radius` - Radius more than 255 is not supported. To use larger radius convert image to f32 and use function for f32.
-/// * `edge_mode` - Edge handling mode, *Kernel clip* is not supported!
+/// # Errors
 ///
-/// # Panics
-/// Panic is stride/width/height/channel configuration do not match provided
+/// Returns a [BlurError] if the image layout is invalid.
 pub fn fast_gaussian_u16(
     image: &mut BlurImageMut<u16>,
     radius: AnisotropicRadius,
@@ -882,21 +1208,18 @@ pub fn fast_gaussian_u16(
     Ok(())
 }
 
-/// Performs gaussian approximation on the image.
+/// Approximates a Gaussian blur in place on a `f32` image.
 ///
-/// Fast gaussian approximation for f32 image. No limitations are expected.
-/// Approximation based on binomial filter. Algorithm is close to stack blur with better results and a little slower speed
-/// O(1) complexity.
+/// The vertical pass runs first. Each radius is clamped to 1 through 65535.
+/// A radius of one skips that axis, preserving the original bits when both
+/// radii are one.
 ///
-/// # Arguments
+/// After setup, the running sums take constant time per output sample.
+/// [EdgeMode::Constant] uses the same edge pixels as [EdgeMode::Clamp].
 ///
-/// * `image` - Image to work in place, see [BlurImageMut] for more info.
-/// * `radius` - a radius up to 65535 is supported.
-/// * `transfer_function` - Transfer function in linear colorspace.
-/// * `edge_mode` - Edge handling mode, *Kernel clip* is not supported!
+/// # Errors
 ///
-/// # Panics
-/// Panic is stride/width/height/channel configuration do not match provided
+/// Returns a [BlurError] if the image layout is invalid.
 pub fn fast_gaussian_f32(
     image: &mut BlurImageMut<f32>,
     radius: AnisotropicRadius,
@@ -925,21 +1248,18 @@ pub fn fast_gaussian_f32(
     Ok(())
 }
 
-/// Performs gaussian approximation on the image.
+/// Approximates a Gaussian blur in place on a `f16` image.
 ///
-/// Fast gaussian approximation for f32 image. No limitations are expected.
-/// Approximation based on binomial filter. Algorithm is close to stack blur with better results and a little slower speed.
-/// O(1) complexity.
+/// The vertical pass runs first. Each radius is clamped to 1 through 65535.
+/// A radius of one skips that axis, preserving the original bits when both
+/// radii are one.
 ///
-/// # Arguments
+/// After setup, the running sums take constant time per output sample.
+/// [EdgeMode::Constant] uses the same edge pixels as [EdgeMode::Clamp].
 ///
-/// * `image` - Image to work in place, see [BlurImageMut] for more info.
-/// * `radius` - a radius up to 65535 is supported.
-/// * `threading_policy` - Threads usage policy.
-/// * `edge_mode` - Edge handling mode, *Kernel clip* is not supported!
+/// # Errors
 ///
-/// # Panics
-/// Panic is stride/width/height/channel configuration do not match provided
+/// Returns a [BlurError] if the image layout is invalid.
 #[cfg(feature = "nightly_f16")]
 #[cfg_attr(docsrs, doc(cfg(feature = "nightly_f16")))]
 pub fn fast_gaussian_f16(
@@ -977,14 +1297,31 @@ mod tests {
 
     /// The ring of a pass has to hold the last `2 * radius` samples: past
     /// radius 512 that is more than the 1024 it once always had.
+    ///
+    /// Only for the rules that read nothing from the far side: for the others
+    /// a row is blurred on a padded copy, which sums in another order.
     #[test]
     fn row_blurs_as_column_at_any_radius() {
         let unit = |bits: u32| (bits >> 8) as f32 / (1u32 << 24) as f32;
         let radii = [1, 9, 179, 180, 512, 513, 700];
-        check_row_equals_column!(f32, FastGaussianDispatchProvider, &radii, unit);
+        let modes = [EdgeMode::Clamp, EdgeMode::Constant];
+        check_row_equals_column!(
+            f32,
+            FastGaussianDispatchProvider,
+            &radii,
+            unit,
+            modes,
+            false
+        );
         #[cfg(feature = "nightly_f16")]
-        check_row_equals_column!(f16, FastGaussianDispatchProvider, &radii, |v| unit(v)
-            as f16);
+        check_row_equals_column!(
+            f16,
+            FastGaussianDispatchProvider,
+            &radii,
+            |v| unit(v) as f16,
+            modes,
+            false
+        );
     }
 
     fn lcg_rand(state: &mut u64) -> u64 {

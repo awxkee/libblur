@@ -74,9 +74,10 @@ fn fgn_vertical_pass_neon_impl_sve<const CN: usize>(
         let height_wide = height as i64;
 
         let radius_64 = radius as i64;
-        const Q: f64 = ((1i64 << 31i64) - 1) as f64;
-        let weight = Q / ((radius as f64) * (radius as f64) * (radius as f64));
-        let v_weight = weight as i32;
+        let scale = crate::reciprocal::Reciprocal::new(radius * radius * radius);
+        // the sums start from half of what the weights add up to, which makes
+        // the division a rounding to the nearest
+        let half = (radius * radius * radius / 2) as i32;
 
         let pv_cn = svwhilelt_b32_u32(0u32, CN as u32);
 
@@ -93,10 +94,10 @@ fn fgn_vertical_pass_neon_impl_sve<const CN: usize>(
             let mut ders2 = svdup_n_s32(0);
             let mut ders3 = svdup_n_s32(0);
 
-            let mut summs0 = svdup_n_s32(0);
-            let mut summs1 = svdup_n_s32(0);
-            let mut summs2 = svdup_n_s32(0);
-            let mut summs3 = svdup_n_s32(0);
+            let mut summs0 = svdup_n_s32(half);
+            let mut summs1 = svdup_n_s32(half);
+            let mut summs2 = svdup_n_s32(half);
+            let mut summs3 = svdup_n_s32(half);
 
             let start_y = 0 - 3 * radius as i64;
 
@@ -109,10 +110,10 @@ fn fgn_vertical_pass_neon_impl_sve<const CN: usize>(
                 let current_y = (y * (stride as i64)) as usize;
 
                 if y >= 0 {
-                    let prepared_px0 = svqrdmulh_n_s32(summs0, v_weight);
-                    let prepared_px1 = svqrdmulh_n_s32(summs1, v_weight);
-                    let prepared_px2 = svqrdmulh_n_s32(summs2, v_weight);
-                    let prepared_px3 = svqrdmulh_n_s32(summs3, v_weight);
+                    let prepared_px0 = crate::sve::svdiv_s32(summs0, scale);
+                    let prepared_px1 = crate::sve::svdiv_s32(summs1, scale);
+                    let prepared_px2 = crate::sve::svdiv_s32(summs2, scale);
+                    let prepared_px3 = crate::sve::svdiv_s32(summs3, scale);
 
                     let dst_ptr0 = bytes.get_ptr(current_y + current_px0);
                     let dst_ptr1 = bytes.get_ptr(current_y + current_px1);
@@ -249,7 +250,7 @@ fn fgn_vertical_pass_neon_impl_sve<const CN: usize>(
         for x in xx..width.min(end) {
             let mut diffs = svdup_n_s32(0);
             let mut ders = svdup_n_s32(0);
-            let mut summs = svdup_n_s32(0);
+            let mut summs = svdup_n_s32(half);
 
             let current_px = (x * CN as u32) as usize;
 
@@ -258,7 +259,7 @@ fn fgn_vertical_pass_neon_impl_sve<const CN: usize>(
                 let current_y = (y * (stride as i64)) as usize;
 
                 if y >= 0 {
-                    let new_px = svqrdmulh_n_s32(summs, v_weight);
+                    let new_px = crate::sve::svdiv_s32(summs, scale);
 
                     let bytes_offset = current_y + current_px;
                     svst1b_u32(
@@ -363,9 +364,10 @@ fn fgn_horizontal_pass_neon_impl_sve<const CN: usize>(
         let width_wide = width as i64;
 
         let radius_64 = radius as i64;
-        const Q: f64 = ((1i64 << 31i64) - 1) as f64;
-        let weight = Q / ((radius as f64) * (radius as f64) * (radius as f64));
-        let v_weight = weight as i32;
+        let scale = crate::reciprocal::Reciprocal::new(radius * radius * radius);
+        // the sums start from half of what the weights add up to, which makes
+        // the division a rounding to the nearest
+        let half = (radius * radius * radius / 2) as i32;
 
         let pv_cn = svwhilelt_b32_u32(0u32, CN as u32);
 
@@ -382,10 +384,10 @@ fn fgn_horizontal_pass_neon_impl_sve<const CN: usize>(
             let mut ders2 = svdup_n_s32(0);
             let mut ders3 = svdup_n_s32(0);
 
-            let mut summs0 = svdup_n_s32(0);
-            let mut summs1 = svdup_n_s32(0);
-            let mut summs2 = svdup_n_s32(0);
-            let mut summs3 = svdup_n_s32(0);
+            let mut summs0 = svdup_n_s32(half);
+            let mut summs1 = svdup_n_s32(half);
+            let mut summs2 = svdup_n_s32(half);
+            let mut summs3 = svdup_n_s32(half);
 
             let current_y0 = ((yy as i64) * (stride as i64)) as usize;
             let current_y1 = ((yy as i64 + 1) * (stride as i64)) as usize;
@@ -396,10 +398,10 @@ fn fgn_horizontal_pass_neon_impl_sve<const CN: usize>(
                 if x >= 0 {
                     let current_px = x as usize * CN;
 
-                    let prepared_px0 = svqrdmulh_n_s32(summs0, v_weight);
-                    let prepared_px1 = svqrdmulh_n_s32(summs1, v_weight);
-                    let prepared_px2 = svqrdmulh_n_s32(summs2, v_weight);
-                    let prepared_px3 = svqrdmulh_n_s32(summs3, v_weight);
+                    let prepared_px0 = crate::sve::svdiv_s32(summs0, scale);
+                    let prepared_px1 = crate::sve::svdiv_s32(summs1, scale);
+                    let prepared_px2 = crate::sve::svdiv_s32(summs2, scale);
+                    let prepared_px3 = crate::sve::svdiv_s32(summs3, scale);
 
                     let dst_ptr0 = bytes.get_ptr(current_y0 + current_px);
                     let dst_ptr1 = bytes.get_ptr(current_y1 + current_px);
@@ -537,7 +539,7 @@ fn fgn_horizontal_pass_neon_impl_sve<const CN: usize>(
         for y in yy..height.min(end) {
             let mut diffs = svdup_n_s32(0);
             let mut ders = svdup_n_s32(0);
-            let mut summs = svdup_n_s32(0);
+            let mut summs = svdup_n_s32(half);
 
             let current_y = ((y as i64) * (stride as i64)) as usize;
 
@@ -545,7 +547,7 @@ fn fgn_horizontal_pass_neon_impl_sve<const CN: usize>(
                 if x >= 0 {
                     let current_px = x as usize * CN;
 
-                    let next_px = svqrdmulh_n_s32(summs, v_weight);
+                    let next_px = crate::sve::svdiv_s32(summs, scale);
 
                     let bytes_offset = current_y + current_px;
 

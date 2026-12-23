@@ -26,12 +26,15 @@
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 use crate::EdgeMode;
-use crate::edge_mode::clamp_edge;
-use crate::neon::fast_gaussian::NeonI32x4;
-use crate::neon::{load_u8_s32_fast, store_u8_s32_x4, store_u8x8_m4, vmulq_by_3_s32};
-use crate::neon::{load_u8_s32_fast_wide, store_u8_s32_x4_wide};
+use crate::fast_gaussian_next::{U8_SIGNED_RADIUS, U8_UNSIGNED_RADIUS};
+use crate::fast_gaussian_next_rows::ClampedStart;
+use crate::fast_gaussian_rows::HorizontalTail;
+use crate::neon::{
+    load_u8_rows_x4, load_u8_rows_x4_wide, load_u8_s32_fast, store_u8_rows_x4,
+    store_u8_rows_x4_wide, store_u8x8_m4, vdivq_s32,
+};
+use crate::reciprocal::{FULL, SHORT, SHORT_UNSHIFTED, SumDivider, UNSIGNED};
 use crate::unsafe_slice::UnsafeSlice;
-use crate::util::ScratchBuffer;
 use std::arch::aarch64::*;
 
 pub(crate) fn fgn_horizontal_pass_neon_u8<const CN: usize>(
@@ -44,298 +47,311 @@ pub(crate) fn fgn_horizontal_pass_neon_u8<const CN: usize>(
     end: u32,
     edge_mode: EdgeMode,
 ) {
+    const {
+        assert!(matches!(CN, 1 | 3 | 4));
+    }
+    debug_assert!((2..=U8_UNSIGNED_RADIUS).contains(&radius));
+    let (by, bias) = SumDivider::for_cube(radius, 255);
+    let pass = if radius > U8_SIGNED_RADIUS {
+        rows::<CN, UNSIGNED>
+    } else if !by.has_high {
+        rows::<CN, FULL>
+    } else if by.high_shift == 0 {
+        rows::<CN, SHORT_UNSHIFTED>
+    } else {
+        rows::<CN, SHORT>
+    };
+    pass(
+        bytes,
+        stride,
+        width,
+        radius,
+        start,
+        end.min(height),
+        edge_mode,
+        by,
+        bias,
+    );
+}
+
+fn rows<const CN: usize, const FORM: u8>(
+    bytes: &UnsafeSlice<u8>,
+    stride: u32,
+    width: u32,
+    radius: u32,
+    start: u32,
+    end: u32,
+    edge_mode: EdgeMode,
+    by: SumDivider,
+    bias: i32,
+) {
+    // The worker owns start..end. Three radii of packed pixels are live
+    // in the ring, at most 768 slots. Each step writes slot x+2r.
     unsafe {
-        let mut buffer = ScratchBuffer::<[NeonI32x4; 4], 1024>::new(1024);
-        let buffer = buffer.as_mut_slice();
+        let (r, w) = (radius as i64, width as i64);
+        let ahead = 3 * r / 2;
+        let clamped = ClampedStart::new(r, edge_mode);
+        let initial = vdupq_n_s32(bias);
+        let zero = vdupq_n_u8(0);
+        let mut buffer = [zero; 1024];
+        let ring = buffer.as_mut_ptr();
+        let at = |x: i64| ring.add((x & 1023) as usize);
+        let finish = |v| vdivq_s32::<FORM>(v, by);
+        let mut tail = HorizontalTail::<CN>::new(width, ahead as u32, edge_mode, 4);
+        let mut y = start;
+        while end.saturating_sub(y) >= 4 {
+            let source = tail.rows::<4>(bytes, stride, y);
+            let [row0, row1, row2, row3] =
+                std::array::from_fn(|k| bytes.get_ptr((y as usize + k) * stride as usize));
+            let mut diffs = [vdupq_n_s32(0); 4];
+            let mut ders = [vdupq_n_s32(0); 4];
+            let mut sums = [initial; 4];
 
-        let width_wide = width as i64;
-
-        let radius_64 = radius as i64;
-        let weight = 1.0f32 / ((radius as f32) * (radius as f32) * (radius as f32));
-        let v_weight = vdupq_n_f32(weight);
-
-        let mut yy = start;
-
-        while yy + 4 <= height.min(end) {
-            let mut diffs0 = vdupq_n_s32(0);
-            let mut diffs1 = vdupq_n_s32(0);
-            let mut diffs2 = vdupq_n_s32(0);
-            let mut diffs3 = vdupq_n_s32(0);
-
-            let mut ders0 = vdupq_n_s32(0);
-            let mut ders1 = vdupq_n_s32(0);
-            let mut ders2 = vdupq_n_s32(0);
-            let mut ders3 = vdupq_n_s32(0);
-
-            let mut summs0 = vdupq_n_s32(0);
-            let mut summs1 = vdupq_n_s32(0);
-            let mut summs2 = vdupq_n_s32(0);
-            let mut summs3 = vdupq_n_s32(0);
-
-            let current_y0 = ((yy as i64) * (stride as i64)) as usize;
-            let current_y1 = ((yy as i64 + 1) * (stride as i64)) as usize;
-            let current_y2 = ((yy as i64 + 2) * (stride as i64)) as usize;
-            let current_y3 = ((yy as i64 + 3) * (stride as i64)) as usize;
-
-            // Writes output pixel `$x` of each row with `$store` and takes it out of
-            // the window.
+            // entering - leaving + 3 * (center - ahead) is within ±1020.
+            // Form it in i16 before widening. The running values need
+            // 32 bits, with sums interpreted as unsigned from radius 204.
+            macro_rules! update {
+                ($x:expr, $pixel:expr) => {
+                    update!(
+                        $x,
+                        at($x - r).read(),
+                        at($x).read(),
+                        at($x + r).read(),
+                        $pixel
+                    )
+                };
+                ($x:expr, $behind:expr, $center:expr, $ahead:expr, $pixel:expr) => {{
+                    let (a, b, c, d) = ($behind, $center, $ahead, $pixel);
+                    if CN == 1 {
+                        let sample = vandq_s32(vreinterpretq_s32_u8(d), vdupq_n_s32(255));
+                        at($x + 2 * r).write(vreinterpretq_u8_s32(sample));
+                        let sides = vsubq_s32(sample, vreinterpretq_s32_u8(a));
+                        let middle = vsubq_s32(vreinterpretq_s32_u8(b), vreinterpretq_s32_u8(c));
+                        let change = vmlaq_n_s32(sides, middle, 3);
+                        diffs[0] = vaddq_s32(diffs[0], change);
+                        ders[0] = vaddq_s32(ders[0], diffs[0]);
+                        sums[0] = vaddq_s32(sums[0], ders[0]);
+                    } else {
+                        at($x + 2 * r).write(d);
+                        let lo = vreinterpretq_s16_u16(vmlaq_n_u16(
+                            vsubl_u8(vget_low_u8(d), vget_low_u8(a)),
+                            vsubl_u8(vget_low_u8(b), vget_low_u8(c)),
+                            3,
+                        ));
+                        let hi = vreinterpretq_s16_u16(vmlaq_n_u16(
+                            vsubl_high_u8(d, a),
+                            vsubl_high_u8(b, c),
+                            3,
+                        ));
+                        diffs[0] = vaddw_s16(diffs[0], vget_low_s16(lo));
+                        diffs[1] = vaddw_high_s16(diffs[1], lo);
+                        diffs[2] = vaddw_s16(diffs[2], vget_low_s16(hi));
+                        diffs[3] = vaddw_high_s16(diffs[3], hi);
+                        for k in 0..4 {
+                            ders[k] = vaddq_s32(ders[k], diffs[k]);
+                            sums[k] = vaddq_s32(sums[k], ders[k]);
+                        }
+                    }
+                }};
+            }
             macro_rules! emit {
                 ($x:expr, $store:ident) => {{
-                    let current_px = $x as usize * CN;
-
-                    let c0 = vcvtq_f32_s32(summs0);
-                    let c1 = vcvtq_f32_s32(summs1);
-                    let c2 = vcvtq_f32_s32(summs2);
-                    let c3 = vcvtq_f32_s32(summs3);
-
-                    let p0 = vmulq_f32(c0, v_weight);
-                    let p1 = vmulq_f32(c1, v_weight);
-                    let p2 = vmulq_f32(c2, v_weight);
-                    let p3 = vmulq_f32(c3, v_weight);
-
-                    let prepared_px0 = vcvtaq_s32_f32(p0);
-                    let prepared_px1 = vcvtaq_s32_f32(p1);
-                    let prepared_px2 = vcvtaq_s32_f32(p2);
-                    let prepared_px3 = vcvtaq_s32_f32(p3);
-
-                    let dst_ptr0 = bytes.get_ptr(current_y0 + current_px);
-                    let dst_ptr1 = bytes.get_ptr(current_y1 + current_px);
-                    let dst_ptr2 = bytes.get_ptr(current_y2 + current_px);
-                    let dst_ptr3 = bytes.get_ptr(current_y3 + current_px);
-
-                    $store::<CN>(
-                        (dst_ptr0, dst_ptr1, dst_ptr2, dst_ptr3),
-                        int32x4x4_t(prepared_px0, prepared_px1, prepared_px2, prepared_px3),
-                    );
-
-                    let d_arr_index_1 = (($x + radius_64) & 1023) as usize;
-                    let d_arr_index_2 = (($x - radius_64) & 1023) as usize;
-                    let d_arr_index = ($x & 1023) as usize;
-
-                    let da_b = buffer.get_unchecked(d_arr_index);
-                    let da_b1 = buffer.get_unchecked(d_arr_index_1);
-                    let da_b2 = buffer.get_unchecked(d_arr_index_2);
-
-                    let stored0 = vld1q_s32(da_b.as_ptr().cast());
-                    let stored1 = vld1q_s32(da_b[1..].as_ptr().cast());
-                    let stored2 = vld1q_s32(da_b[2..].as_ptr().cast());
-                    let stored3 = vld1q_s32(da_b[3..].as_ptr().cast());
-
-                    let stored_10 = vld1q_s32(da_b1.as_ptr().cast());
-                    let stored_11 = vld1q_s32(da_b1[1..].as_ptr().cast());
-                    let stored_12 = vld1q_s32(da_b1[2..].as_ptr().cast());
-                    let stored_13 = vld1q_s32(da_b1[3..].as_ptr().cast());
-
-                    let j0 = vsubq_s32(stored0, stored_10);
-                    let j1 = vsubq_s32(stored1, stored_11);
-                    let j2 = vsubq_s32(stored2, stored_12);
-                    let j3 = vsubq_s32(stored3, stored_13);
-
-                    let stored_20 = vld1q_s32(da_b2.as_ptr().cast());
-                    let stored_21 = vld1q_s32(da_b2[1..].as_ptr().cast());
-                    let stored_22 = vld1q_s32(da_b2[2..].as_ptr().cast());
-                    let stored_23 = vld1q_s32(da_b2[3..].as_ptr().cast());
-
-                    let k0 = vmulq_by_3_s32(j0);
-                    let k1 = vmulq_by_3_s32(j1);
-                    let k2 = vmulq_by_3_s32(j2);
-                    let k3 = vmulq_by_3_s32(j3);
-
-                    let new_diff0 = vsubq_s32(k0, stored_20);
-                    let new_diff1 = vsubq_s32(k1, stored_21);
-                    let new_diff2 = vsubq_s32(k2, stored_22);
-                    let new_diff3 = vsubq_s32(k3, stored_23);
-
-                    diffs0 = vaddq_s32(diffs0, new_diff0);
-                    diffs1 = vaddq_s32(diffs1, new_diff1);
-                    diffs2 = vaddq_s32(diffs2, new_diff2);
-                    diffs3 = vaddq_s32(diffs3, new_diff3);
-                }};
-            }
-
-            // Brings pixel `$px` of each row into the window at step `$x`, read with
-            // `$load`.
-            macro_rules! enter {
-                ($x:expr, $px:expr, $load:ident) => {{
-                    let next_row_px = $px * CN;
-                    let s_ptr0 = bytes.get_ptr(current_y0 + next_row_px);
-                    let s_ptr1 = bytes.get_ptr(current_y1 + next_row_px);
-                    let s_ptr2 = bytes.get_ptr(current_y2 + next_row_px);
-                    let s_ptr3 = bytes.get_ptr(current_y3 + next_row_px);
-
-                    let pixel_color0 = $load::<CN>(s_ptr0);
-                    let pixel_color1 = $load::<CN>(s_ptr1);
-                    let pixel_color2 = $load::<CN>(s_ptr2);
-                    let pixel_color3 = $load::<CN>(s_ptr3);
-
-                    let arr_index = (($x + 2 * radius_64) & 1023) as usize;
-
-                    diffs0 = vaddq_s32(diffs0, pixel_color0);
-                    diffs1 = vaddq_s32(diffs1, pixel_color1);
-                    diffs2 = vaddq_s32(diffs2, pixel_color2);
-                    diffs3 = vaddq_s32(diffs3, pixel_color3);
-
-                    let da_b = buffer.get_unchecked_mut(arr_index);
-
-                    vst1q_s32(da_b.as_mut_ptr().cast(), pixel_color0);
-                    vst1q_s32(da_b[1..].as_mut_ptr().cast(), pixel_color1);
-                    vst1q_s32(da_b[2..].as_mut_ptr().cast(), pixel_color2);
-                    vst1q_s32(da_b[3..].as_mut_ptr().cast(), pixel_color3);
-
-                    ders0 = vaddq_s32(ders0, diffs0);
-                    ders1 = vaddq_s32(ders1, diffs1);
-                    ders2 = vaddq_s32(ders2, diffs2);
-                    ders3 = vaddq_s32(ders3, diffs3);
-
-                    summs0 = vaddq_s32(summs0, ders0);
-                    summs1 = vaddq_s32(summs1, ders1);
-                    summs2 = vaddq_s32(summs2, ders2);
-                    summs3 = vaddq_s32(summs3, ders3);
-                }};
-            }
-
-            // Brings in the pixel the edge mode picks for step `$x`: read wide unless
-            // it is the last pixel of its row.
-            macro_rules! enter_at_edge {
-                ($x:expr) => {{
-                    let next_row_x = clamp_edge!(edge_mode, $x + 3 * radius_64 / 2, 0, width_wide);
-                    if next_row_x < (width_wide - 1) as usize {
-                        enter!($x, next_row_x, load_u8_s32_fast_wide);
+                    let p = $x as usize * CN;
+                    if CN == 1 {
+                        let result = vreinterpretq_u8_s32(finish(sums[0]));
+                        vst1q_lane_u8::<0>(row0.add(p), result);
+                        vst1q_lane_u8::<4>(row1.add(p), result);
+                        vst1q_lane_u8::<8>(row2.add(p), result);
+                        vst1q_lane_u8::<12>(row3.add(p), result);
                     } else {
-                        enter!($x, next_row_x, load_u8_s32_fast);
+                        $store::<CN>(
+                            (row0.add(p), row1.add(p), row2.add(p), row3.add(p)),
+                            int32x4x4_t(
+                                finish(sums[0]),
+                                finish(sums[1]),
+                                finish(sums[2]),
+                                finish(sums[3]),
+                            ),
+                        );
+                    }
+                }};
+            }
+            macro_rules! at_edge {
+                ($step:expr) => {{
+                    let ([a, b, c, d], wide) = source.edge($step);
+                    if wide {
+                        load_u8_rows_x4_wide::<CN>((a, b, c, d))
+                    } else {
+                        load_u8_rows_x4::<CN>((a, b, c, d))
                     }
                 }};
             }
 
-            // the window fills up: nothing is written yet
-            for x in (0 - 3 * radius_64)..0 {
-                if x + radius_64 >= 0 {
-                    let arr_index = (x & 1023) as usize;
-                    let arr_index_1 = ((x + radius_64) & 1023) as usize;
-                    let da_b = buffer.get_unchecked(arr_index);
-                    let da_b1 = buffer.get_unchecked(arr_index_1);
-
-                    let stored0 = vld1q_s32(da_b.as_ptr().cast());
-                    let stored1 = vld1q_s32(da_b[1..].as_ptr().cast());
-                    let stored2 = vld1q_s32(da_b[2..].as_ptr().cast());
-                    let stored3 = vld1q_s32(da_b[3..].as_ptr().cast());
-
-                    let stored_10 = vld1q_s32(da_b1.as_ptr().cast());
-                    let stored_11 = vld1q_s32(da_b1[1..].as_ptr().cast());
-                    let stored_12 = vld1q_s32(da_b1[2..].as_ptr().cast());
-                    let stored_13 = vld1q_s32(da_b1[3..].as_ptr().cast());
-
-                    diffs0 = vmlaq_n_s32(diffs0, vsubq_s32(stored0, stored_10), 3);
-                    diffs1 = vmlaq_n_s32(diffs1, vsubq_s32(stored1, stored_11), 3);
-                    diffs2 = vmlaq_n_s32(diffs2, vsubq_s32(stored2, stored_12), 3);
-                    diffs3 = vmlaq_n_s32(diffs3, vsubq_s32(stored3, stored_13), 3);
-                } else if x + 2 * radius_64 >= 0 {
-                    let arr_index = ((x + radius_64) & 1023) as usize;
-                    let da_b = buffer.get_unchecked(arr_index);
-
-                    let stored0 = vld1q_s32(da_b.as_ptr().cast());
-                    let stored1 = vld1q_s32(da_b[1..].as_ptr().cast());
-                    let stored2 = vld1q_s32(da_b[2..].as_ptr().cast());
-                    let stored3 = vld1q_s32(da_b[3..].as_ptr().cast());
-
-                    diffs0 = vmlaq_n_s32(diffs0, stored0, -3);
-                    diffs1 = vmlaq_n_s32(diffs1, stored1, -3);
-                    diffs2 = vmlaq_n_s32(diffs2, stored2, -3);
-                    diffs3 = vmlaq_n_s32(diffs3, stored3, -3);
+            let mut begin = -3 * r;
+            if let Some(seed) = clamped {
+                let first = at_edge!(begin);
+                for x in -r..-r + seed.steps as i64 {
+                    at(x).write(first);
                 }
-                enter_at_edge!(x);
+                let samples = if CN == 1 {
+                    [vreinterpretq_s32_u8(first); 4]
+                } else {
+                    let lo = vmovl_u8(vget_low_u8(first));
+                    let hi = vmovl_high_u8(first);
+                    [
+                        vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(lo))),
+                        vreinterpretq_s32_u32(vmovl_high_u16(lo)),
+                        vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(hi))),
+                        vreinterpretq_s32_u32(vmovl_high_u16(hi)),
+                    ]
+                };
+                for k in 0..4 {
+                    diffs[k] = vmulq_n_s32(samples[k], seed.dif);
+                    ders[k] = vmulq_n_s32(samples[k], seed.der);
+                    sums[k] = vmlaq_n_s32(initial, samples[k], seed.sum);
+                }
+                begin += seed.steps as i64;
             }
-
-            // The pixel coming in lies inside the row and is not its last one, so no
-            // edge mode is involved and a 3 channel pixel is read and written as 4
-            // values: the 4th one read is ignored, and the 4th one written is the next
-            // pixel's first, which is written next. It must not be the value read in
-            // the same step, so the pixel coming in has to be at least 2 ahead.
-            let ahead = 3 * radius_64 / 2;
-            let inner = if ahead >= 2 {
-                (width_wide - 1 - ahead).max(0)
+            // Missing taps are zero until their samples have entered.
+            for x in begin..0 {
+                let b = if x >= -r { at(x).read() } else { zero };
+                let c = if x >= -2 * r { at(x + r).read() } else { zero };
+                update!(x, zero, b, c, at_edge!(x));
+            }
+            let inner = source.first_tail();
+            let mut x = 0;
+            if CN == 1 {
+                // One word per row holds four consecutive samples. Load
+                // them all before any overlapping store at small radii.
+                while x + 3 < inner {
+                    let [a, b, c, d] = source.interior(x);
+                    let v = vreinterpretq_u32_u8(load_u8_rows_x4::<4>((a, b, c, d)));
+                    let mut out = vdupq_n_s32(0);
+                    for i in 0..4 {
+                        let u = x + i;
+                        let shift = 8 * i as i32;
+                        let pixel = vreinterpretq_u8_u32(vshlq_u32(v, vdupq_n_s32(-shift)));
+                        let q = finish(sums[0]);
+                        out = vorrq_s32(out, vshlq_s32(q, vdupq_n_s32(shift)));
+                        update!(u, pixel);
+                    }
+                    let p = x as usize;
+                    vst1q_lane_s32::<0>(row0.add(p).cast(), out);
+                    vst1q_lane_s32::<1>(row1.add(p).cast(), out);
+                    vst1q_lane_s32::<2>(row2.add(p).cast(), out);
+                    vst1q_lane_s32::<3>(row3.add(p).cast(), out);
+                    x += 4;
+                }
             } else {
-                0
-            };
-            for x in 0..inner {
-                emit!(x, store_u8_s32_x4_wide);
-                enter!(x, (x + ahead) as usize, load_u8_s32_fast_wide);
+                // The bound leaves a third pixel after each RGB pair, so
+                // the 8-byte loads stay in the row. We load both entering
+                // pixels before storing. The next output replaces the two
+                // surplus bytes of each RGB store.
+                while x + 1 < inner {
+                    let [a, b, c, d] = source.interior(x);
+                    let mut ab = vld1q_lane_u64::<0>(a.cast(), vdupq_n_u64(0));
+                    ab = vld1q_lane_u64::<1>(b.cast(), ab);
+                    let mut cd = vld1q_lane_u64::<0>(c.cast(), vdupq_n_u64(0));
+                    cd = vld1q_lane_u64::<1>(d.cast(), cd);
+                    let p0 = vreinterpretq_u8_u32(vuzp1q_u32(
+                        vreinterpretq_u32_u64(ab),
+                        vreinterpretq_u32_u64(cd),
+                    ));
+                    let p1 = if CN == 3 {
+                        vreinterpretq_u8_u32(vuzp1q_u32(
+                            vreinterpretq_u32_u64(vshrq_n_u64::<24>(ab)),
+                            vreinterpretq_u32_u64(vshrq_n_u64::<24>(cd)),
+                        ))
+                    } else {
+                        vreinterpretq_u8_u32(vuzp2q_u32(
+                            vreinterpretq_u32_u64(ab),
+                            vreinterpretq_u32_u64(cd),
+                        ))
+                    };
+                    let narrow = |sums: [int32x4_t; 4]| {
+                        let a =
+                            vcombine_s16(vmovn_s32(finish(sums[0])), vmovn_s32(finish(sums[1])));
+                        let b =
+                            vcombine_s16(vmovn_s32(finish(sums[2])), vmovn_s32(finish(sums[3])));
+                        vreinterpretq_u32_s8(vcombine_s8(vmovn_s16(a), vmovn_s16(b)))
+                    };
+                    let q0 = narrow(sums);
+                    update!(x, p0);
+                    let q1 = narrow(sums);
+                    update!(x + 1, p1);
+                    let merge = |v| {
+                        let v = vreinterpretq_u64_u32(v);
+                        if CN == 3 {
+                            vsliq_n_u64::<24>(v, vshrq_n_u64::<32>(v))
+                        } else {
+                            v
+                        }
+                    };
+                    let a = merge(vzip1q_u32(q0, q1));
+                    let b = merge(vzip2q_u32(q0, q1));
+                    let p = x as usize * CN;
+                    vst1q_lane_u64::<0>(row0.add(p).cast(), a);
+                    vst1q_lane_u64::<1>(row1.add(p).cast(), a);
+                    vst1q_lane_u64::<0>(row2.add(p).cast(), b);
+                    vst1q_lane_u64::<1>(row3.add(p).cast(), b);
+                    x += 2;
+                }
             }
-
-            // the window has reached the row's end
-            for x in inner..(width as i64) {
-                emit!(x, store_u8_s32_x4);
-                enter_at_edge!(x);
+            for x in x..inner {
+                let [a, b, c, d] = source.interior(x);
+                let pixel = load_u8_rows_x4_wide::<CN>((a, b, c, d));
+                emit!(x, store_u8_rows_x4_wide);
+                update!(x, pixel);
             }
-            yy += 4;
+            // Original samples for wrapping and reflection were saved
+            // before the first write. For Clamp, load the last pixel once
+            // before a wide RGB store can touch its first byte.
+            if crate::fast_gaussian::reads_far_side(edge_mode) {
+                for x in inner..w - 1 {
+                    emit!(x, store_u8_rows_x4_wide);
+                    update!(x, at_edge!(x));
+                }
+            } else {
+                let last = at_edge!(inner);
+                for x in inner..w - 1 {
+                    emit!(x, store_u8_rows_x4_wide);
+                    update!(x, last);
+                }
+            }
+            emit!(w - 1, store_u8_rows_x4);
+            y += 4;
         }
 
-        for y in yy..height.min(end) {
-            let mut diffs: int32x4_t = vdupq_n_s32(0);
-            let mut ders: int32x4_t = vdupq_n_s32(0);
-            let mut summs: int32x4_t = vdupq_n_s32(0);
-
-            let current_y = ((y as i64) * (stride as i64)) as usize;
-
-            for x in (0 - 3 * radius_64)..(width as i64) {
+        // A final group of fewer than four rows uses one lane per
+        // channel. Reuse the same ring, storing a widened pixel per slot.
+        for y in y..end {
+            let source = tail.rows::<1>(bytes, stride, y);
+            let row = bytes.get_ptr(y as usize * stride as usize);
+            let mut dif = vdupq_n_s32(0);
+            let mut der = vdupq_n_s32(0);
+            let mut sum = initial;
+            for x in -3 * r..w {
                 if x >= 0 {
-                    let current_px = x as usize * CN;
-
-                    let prepared_px_s32 = vcvtaq_s32_f32(vmulq_f32(vcvtq_f32_s32(summs), v_weight));
-                    let prepared_u16 = vqmovun_s32(prepared_px_s32);
-                    let prepared_u8 = vqmovn_u16(vcombine_u16(prepared_u16, prepared_u16));
-
-                    let bytes_offset = current_y + current_px;
-
-                    store_u8x8_m4::<CN>(bytes.get_ptr(bytes_offset), prepared_u8);
-
-                    let d_arr_index_1 = ((x + radius_64) & 1023) as usize;
-                    let d_arr_index_2 = ((x - radius_64) & 1023) as usize;
-                    let d_arr_index = (x & 1023) as usize;
-
-                    let buf_ptr = buffer.get_unchecked(d_arr_index);
-                    let stored = vld1q_s32(buf_ptr.as_ptr().cast());
-
-                    let buf_ptr_1 = buffer.get_unchecked(d_arr_index_1);
-                    let stored_1 = vld1q_s32(buf_ptr_1.as_ptr().cast());
-
-                    let buf_ptr_2 = buffer.get_unchecked(d_arr_index_2);
-                    let stored_2 = vld1q_s32(buf_ptr_2.as_ptr().cast());
-
-                    let new_diff = vsubq_s32(vmulq_by_3_s32(vsubq_s32(stored, stored_1)), stored_2);
-                    diffs = vaddq_s32(diffs, new_diff);
-                } else if x + radius_64 >= 0 {
-                    let arr_index = (x & 1023) as usize;
-                    let arr_index_1 = ((x + radius_64) & 1023) as usize;
-                    let buf_ptr = buffer.get_unchecked(arr_index);
-                    let stored = vld1q_s32(buf_ptr.as_ptr().cast());
-
-                    let buf_ptr_1 = buffer.get_unchecked(arr_index_1);
-                    let stored_1 = vld1q_s32(buf_ptr_1.as_ptr().cast());
-
-                    diffs = vmlaq_n_s32(diffs, vsubq_s32(stored, stored_1), 3);
-                } else if x + 2 * radius_64 >= 0 {
-                    let arr_index = ((x + radius_64) & 1023) as usize;
-                    let buf_ptr = buffer.get_unchecked(arr_index..);
-                    let stored = vld1q_s32(buf_ptr.as_ptr().cast());
-                    diffs = vmlaq_n_s32(diffs, stored, -3);
+                    let half = vqmovun_s32(finish(sum));
+                    let pixel = vqmovn_u16(vcombine_u16(half, half));
+                    store_u8x8_m4::<CN>(row.add(x as usize * CN), pixel);
+                    if x + 1 == w {
+                        break;
+                    }
+                    dif = vsubq_s32(dif, vreinterpretq_s32_u8(at(x - r).read()));
                 }
-
-                let next_row_y = (y as usize) * (stride as usize);
-                let next_row_x = clamp_edge!(edge_mode, x + 3 * radius_64 / 2, 0, width_wide);
-                let next_row_px = next_row_x * CN;
-
-                let s_ptr = bytes.get_ptr(next_row_y + next_row_px);
-
-                let pixel_color = load_u8_s32_fast::<CN>(s_ptr);
-
-                let arr_index = ((x + 2 * radius_64) & 1023) as usize;
-                let buf_ptr = buffer.get_unchecked_mut(arr_index);
-
-                diffs = vaddq_s32(diffs, pixel_color);
-                ders = vaddq_s32(ders, diffs);
-                summs = vaddq_s32(summs, ders);
-                vst1q_s32(buf_ptr.as_mut_ptr().cast(), pixel_color);
+                if x >= -r {
+                    dif = vmlaq_n_s32(dif, vreinterpretq_s32_u8(at(x).read()), 3);
+                }
+                if x >= -2 * r {
+                    dif = vmlaq_n_s32(dif, vreinterpretq_s32_u8(at(x + r).read()), -3);
+                }
+                let ([src], _) = source.edge(x);
+                let pixel = load_u8_s32_fast::<CN>(src);
+                at(x + 2 * r).write(vreinterpretq_u8_s32(pixel));
+                dif = vaddq_s32(dif, pixel);
+                der = vaddq_s32(der, dif);
+                sum = vaddq_s32(sum, der);
             }
         }
     }

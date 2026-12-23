@@ -28,7 +28,8 @@
  */
 use crate::primitives::PrimitiveCast;
 use crate::stackblur::rows::{RowsKernel, blur_rows};
-use crate::stackblur::stack_blur_pass::StackBlurWorkingPass;
+use crate::stackblur::stack_blur_pass::{StackBlurWorkingPass, worker_bounds};
+use crate::stackblur::stack_sum::StackSum;
 use crate::unsafe_slice::UnsafeSlice;
 use std::marker::PhantomData;
 use std::ops::{AddAssign, Mul, Sub, SubAssign};
@@ -50,10 +51,10 @@ impl<T, J, F, const CN: usize> Default for VerticalStackBlurPass<T, J, F, CN> {
 }
 
 /// Row-by-row vertical pass for any sample type: the sums are `J`, the stack
-/// keeps the samples as they are, and a sum becomes a sample through `f32`.
-pub(crate) struct ScalarRows<T, J> {
+/// keeps the samples as they are, and a sum becomes a sample as [StackSum] says.
+pub(crate) struct ScalarRows<T, J: StackSum> {
     radius: u32,
-    scale: f32,
+    scale: J::Scale,
     sums: Vec<J>,
     sum_in: Vec<J>,
     sum_out: Vec<J>,
@@ -71,9 +72,9 @@ fn scalar_step<T, J>(
     sum_in: &mut [J],
     sum_out: &mut [J],
     slot: &mut [T],
-    scale: f32,
+    scale: J::Scale,
 ) where
-    J: Copy + AddAssign<J> + SubAssign + PrimitiveCast<f32> + PrimitiveCast<T>,
+    J: Copy + AddAssign<J> + SubAssign + PrimitiveCast<f32> + PrimitiveCast<T> + StackSum,
     T: Copy + PrimitiveCast<J>,
     f32: PrimitiveCast<J>,
 {
@@ -81,9 +82,7 @@ fn scalar_step<T, J>(
     let (next, src, slot) = (&next[..n], &src[..n], &mut slot[..n]);
     let (sums, sum_in, sum_out) = (&mut sums[..n], &mut sum_in[..n], &mut sum_out[..n]);
     for c in 0..n {
-        let sum_f32: f32 = sums[c].cast_();
-        let blurred: J = (sum_f32 * scale).cast_();
-        dst[c] = blurred.cast_();
+        dst[c] = sums[c].normalized(scale).cast_();
 
         sums[c] -= sum_out[c];
         sum_out[c] -= slot[c].cast_();
@@ -109,6 +108,7 @@ where
         + SubAssign
         + PrimitiveCast<f32>
         + PrimitiveCast<T>
+        + StackSum
         + Default,
     T: Copy + PrimitiveCast<J> + Default,
     u32: PrimitiveCast<J>,
@@ -123,7 +123,7 @@ where
     fn new(radius: u32, n: usize) -> Self {
         ScalarRows {
             radius,
-            scale: 1. / ((radius as f32 + 1.) * (radius as f32 + 1.)),
+            scale: J::scale(radius),
             sums: vec![J::default(); n],
             sum_in: vec![J::default(); n],
             sum_out: vec![J::default(); n],
@@ -190,9 +190,7 @@ where
     unsafe fn last(&mut self, dst: *mut T, n: usize) {
         let dst = unsafe { std::slice::from_raw_parts_mut(dst, n) };
         for (dst, &sum) in dst.iter_mut().zip(self.sums.iter()) {
-            let sum_f32: f32 = sum.cast_();
-            let blurred: J = (sum_f32 * self.scale).cast_();
-            *dst = blurred.cast_();
+            *dst = sum.normalized(self.scale).cast_();
         }
     }
 }
@@ -208,6 +206,7 @@ where
         + PrimitiveCast<F>
         + SubAssign
         + PrimitiveCast<T>
+        + StackSum
         + Default,
     T: Copy + PrimitiveCast<J> + Default,
     i32: PrimitiveCast<J>,
@@ -227,8 +226,7 @@ where
         thread: usize,
         total_threads: usize,
     ) {
-        let min_x = thread * width as usize / total_threads;
-        let max_x = (thread + 1) * width as usize / total_threads;
+        let (min_x, max_x) = worker_bounds(width, thread, total_threads);
         blur_rows::<T, ScalarRows<T, J>>(
             pixels,
             stride as usize,
@@ -251,6 +249,7 @@ where
         + PrimitiveCast<F>
         + SubAssign
         + PrimitiveCast<T>
+        + StackSum
         + Default,
     T: Copy + PrimitiveCast<J> + Default,
     i32: PrimitiveCast<J>,
@@ -280,23 +279,23 @@ mod tests {
     use super::*;
     use crate::stackblur::rows::testing::{check_float, check_integer};
 
-    fn scale(radius: u32) -> f32 {
-        1. / ((radius as f32 + 1.) * (radius as f32 + 1.))
+    fn weights(radius: u32) -> i64 {
+        (radius as i64 + 1) * (radius as i64 + 1)
     }
 
     #[test]
-    fn integer_sums_are_exact_and_truncated() {
+    fn integer_sums_are_exact_and_rounded_down() {
         check_integer::<u8, ScalarRows<u8, i32>>(
             |v| v as u8,
-            |sum, radius| (sum as f32 * scale(radius)) as u8,
+            |sum, radius| (sum / weights(radius)) as u8,
         );
         check_integer::<u16, ScalarRows<u16, i32>>(
             |v| v as u16 >> 4,
-            |sum, radius| (sum as f32 * scale(radius)) as u16,
+            |sum, radius| (sum / weights(radius)) as u16,
         );
         check_integer::<u16, ScalarRows<u16, i64>>(
             |v| v as u16,
-            |sum, radius| (sum as f32 * scale(radius)) as u16,
+            |sum, radius| (sum / weights(radius)) as u16,
         );
     }
 

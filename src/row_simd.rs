@@ -137,6 +137,8 @@ pub(crate) trait RowSimd: Copy + 'static {
     type I16: Copy;
     type I32: Copy;
     type F32: Copy;
+    /// Half as many `f64` as a vector has 32-bit values.
+    type F64: Copy;
 
     /// Runs `f` compiled for the instruction set, so that the operations
     /// inline into it.
@@ -183,13 +185,12 @@ pub(crate) trait RowSimd: Copy + 'static {
     unsafe fn load_i32(p: *const i32) -> Self::I32;
     unsafe fn store_i32(p: *mut i32, v: Self::I32);
     unsafe fn add_i32(a: Self::I32, b: Self::I32) -> Self::I32;
-    /// `v as f32 * scale`, rounded as the instruction set's column loops
-    /// round it: half away from zero on NEON, half to even on x86.
-    unsafe fn scale_i32(v: Self::I32, scale: f32) -> Self::I32;
-    /// `v as f32 * scale` with the fraction dropped, as a cast drops it.
-    unsafe fn trunc_scale_i32(v: Self::I32, scale: f32) -> Self::I32;
-    /// `v * n`, wrapping.
-    unsafe fn mul_i32_n(v: Self::I32, n: i32) -> Self::I32;
+    /// `v / div` rounded down, for the `div` of `by` and each `v` from 0 to
+    /// its top, by the form `FORM` of `by`.
+    unsafe fn div_i32<const FORM: u8>(v: Self::I32, by: crate::reciprocal::SumDivider)
+    -> Self::I32;
+    /// Whether `by` has the form `form` on this instruction set.
+    fn divides_by(by: &crate::reciprocal::SumDivider, form: u8) -> bool;
 
     unsafe fn load_f32(p: *const f32) -> Self::F32;
     unsafe fn store_f32(p: *mut f32, v: Self::F32);
@@ -197,9 +198,19 @@ pub(crate) trait RowSimd: Copy + 'static {
     unsafe fn add_f32(a: Self::F32, b: Self::F32) -> Self::F32;
     unsafe fn sub_f32(a: Self::F32, b: Self::F32) -> Self::F32;
     unsafe fn mul_f32(a: Self::F32, b: Self::F32) -> Self::F32;
-    unsafe fn neg_f32(a: Self::F32) -> Self::F32;
     /// `a * b + c`, rounded once. Only where the instruction set has it.
     unsafe fn fma_f32(a: Self::F32, b: Self::F32, c: Self::F32) -> Self::F32;
+
+    /// The values of `v` as `f64`, in their order.
+    unsafe fn widen_f32(v: Self::F32) -> [Self::F64; 2];
+    /// Undoes [RowSimd::widen_f32], each value rounded to the nearest `f32`.
+    unsafe fn narrow_f64(v: [Self::F64; 2]) -> Self::F32;
+    unsafe fn load_f64(p: *const f64) -> Self::F64;
+    unsafe fn store_f64(p: *mut f64, v: Self::F64);
+    unsafe fn splat_f64(v: f64) -> Self::F64;
+    unsafe fn add_f64(a: Self::F64, b: Self::F64) -> Self::F64;
+    unsafe fn sub_f64(a: Self::F64, b: Self::F64) -> Self::F64;
+    unsafe fn mul_f64(a: Self::F64, b: Self::F64) -> Self::F64;
 
     #[cfg(feature = "nightly_f16")]
     unsafe fn load_f16(p: *const f16) -> Self::F32;
@@ -221,12 +232,14 @@ pub(crate) trait RowSimdLarge: RowSimd {
     /// As many values as a 32-bit vector holds.
     unsafe fn load_i64(p: *const i64) -> [Self::I64; 2];
     unsafe fn store_i64(p: *mut i64, v: [Self::I64; 2]);
-    unsafe fn add_i64(a: [Self::I64; 2], b: [Self::I64; 2]) -> [Self::I64; 2];
     /// `acc + v` with `v` sign-extended.
     unsafe fn add_i32_i64(acc: [Self::I64; 2], v: Self::I32) -> [Self::I64; 2];
-    /// `v as f64 * scale` as the instruction set's column loop rounds and
-    /// narrows it.
-    unsafe fn scale_i64(v: [Self::I64; 2], scale: f64) -> Self::I32;
+    /// `(4 * v + 1) as f64 * quarter` to the nearest whole number, narrowed.
+    /// With `quarter` a quarter of one over a divisor that is `v` over the
+    /// divisor to the nearest, a half going up: the one added keeps the
+    /// product away from a half, whichever way the instruction set would
+    /// round it.
+    unsafe fn div_i64(v: [Self::I64; 2], quarter: f64) -> Self::I32;
 }
 
 /// An integer sample: how a block of them is read and written, and how the
@@ -414,7 +427,8 @@ impl<S: RowSimd> FloatSample<S> for f16 {
 
 /// How an integer sum becomes a sample value.
 pub(crate) trait Finish<S: RowSimd>: Copy + 'static {
-    fn new(radius: u32) -> Self;
+    /// The divider and the matching initial sum.
+    fn with_initial(radius: u32) -> (Self, i32);
     /// # Safety
     /// As [RowSimd].
     unsafe fn apply(self, sum: S::I32) -> S::I32;
@@ -424,18 +438,6 @@ pub(crate) trait Finish<S: RowSimd>: Copy + 'static {
 /// loops computes it: the last bit depends on it.
 pub(crate) trait Weight: Copy + 'static {
     fn of(radius: u32) -> f32;
-}
-
-#[cfg(all(target_arch = "aarch64", feature = "neon"))]
-/// `1 / radius^2` in `f64`, then rounded.
-#[derive(Clone, Copy)]
-pub(crate) struct SquareWide;
-
-#[cfg(all(target_arch = "aarch64", feature = "neon"))]
-impl Weight for SquareWide {
-    fn of(radius: u32) -> f32 {
-        (1f64 / (radius as f64 * radius as f64)) as f32
-    }
 }
 
 /// `1 / radius^2` in `f32`.
@@ -448,34 +450,50 @@ impl Weight for Square {
     }
 }
 
-/// `1 / radius^3` in `f32`.
+/// A division by `radius^2`, exact and rounded down, of the sums of samples
+/// up to `MAX`, by the form `FORM` of a
+/// [SumDivider](crate::reciprocal::SumDivider). Its initial sum gives
+/// rounding to the nearest with a half going up on every instruction set.
 #[derive(Clone, Copy)]
-pub(crate) struct Cube;
+pub(crate) struct OverSquare<const MAX: u32, const FORM: u8>(crate::reciprocal::SumDivider);
 
-impl Weight for Cube {
-    fn of(radius: u32) -> f32 {
-        1.0f32 / ((radius as f32) * (radius as f32) * (radius as f32))
-    }
-}
-
-/// A float multiply by the weight `W`, rounded by the instruction set.
-#[derive(Clone, Copy)]
-pub(crate) struct Scaled<W> {
-    scale: f32,
-    weight: PhantomData<W>,
-}
-
-impl<S: RowSimd, W: Weight> Finish<S> for Scaled<W> {
-    fn new(radius: u32) -> Self {
-        Scaled {
-            scale: W::of(radius),
-            weight: PhantomData,
-        }
+impl<S: RowSimd, const MAX: u32, const FORM: u8> Finish<S> for OverSquare<MAX, FORM> {
+    /// For a radius from 2 whose divider has the form.
+    fn with_initial(radius: u32) -> (Self, i32) {
+        let (by, initial) = crate::reciprocal::SumDivider::for_square(radius, MAX);
+        debug_assert!(S::divides_by(&by, FORM));
+        (OverSquare(by), initial)
     }
 
     #[inline(always)]
     unsafe fn apply(self, sum: S::I32) -> S::I32 {
-        unsafe { S::scale_i32(sum, self.scale) }
+        unsafe { S::div_i32::<FORM>(sum, self.0) }
+    }
+}
+
+/// As [OverSquare], a division by `radius^3`: the sums of the fast gaussian
+/// next, which start from half of that.
+#[derive(Clone, Copy)]
+pub(crate) struct OverCube<const MAX: u32, const FORM: u8>(crate::reciprocal::SumDivider);
+
+impl<const MAX: u32, const FORM: u8> OverCube<MAX, FORM> {
+    /// The divider of a radius from 2 while 32-bit sums hold.
+    pub(crate) fn divider(radius: u32) -> crate::reciprocal::SumDivider {
+        crate::reciprocal::SumDivider::for_cube(radius, MAX).0
+    }
+}
+
+impl<S: RowSimd, const MAX: u32, const FORM: u8> Finish<S> for OverCube<MAX, FORM> {
+    /// For a radius from 2 whose divider has the form.
+    fn with_initial(radius: u32) -> (Self, i32) {
+        let (by, initial) = crate::reciprocal::SumDivider::for_cube(radius, MAX);
+        debug_assert!(S::divides_by(&by, FORM));
+        (OverCube(by), initial)
+    }
+
+    #[inline(always)]
+    unsafe fn apply(self, sum: S::I32) -> S::I32 {
+        unsafe { S::div_i32::<FORM>(sum, self.0) }
     }
 }
 

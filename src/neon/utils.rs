@@ -38,24 +38,6 @@ pub(crate) unsafe fn load_u8_s32_fast<const CN: usize>(ptr: *const u8) -> int32x
     unsafe { vreinterpretq_s32_u32(load_u8_u32_fast::<CN>(ptr)) }
 }
 
-/// [load_u8_s32_fast] for a pixel that has another pixel after it in its row: a
-/// 3 channel pixel is read as 4 bytes, so the 4th lane holds the next pixel's
-/// first byte, not zero.
-///
-/// # Safety
-///
-/// For `CN == 3` the pointer must be valid for reading 4 bytes.
-#[inline(always)]
-pub(crate) unsafe fn load_u8_s32_fast_wide<const CN: usize>(ptr: *const u8) -> int32x4_t {
-    unsafe {
-        if CN == 3 {
-            load_u8_s32_fast::<4>(ptr)
-        } else {
-            load_u8_s32_fast::<CN>(ptr)
-        }
-    }
-}
-
 #[inline(always)]
 pub(crate) unsafe fn store_f32<const CN: usize>(dst_ptr: *mut f32, regi: float32x4_t) {
     unsafe {
@@ -90,6 +72,7 @@ pub(crate) unsafe fn store_f32_wide<const CN: usize>(dst_ptr: *mut f32, regi: fl
     }
 }
 
+#[cfg(feature = "rdm")]
 #[inline(always)]
 pub(crate) unsafe fn store_u8_s32<const CN: usize>(dst_ptr: *mut u8, regi: int32x4_t) {
     unsafe {
@@ -326,85 +309,6 @@ pub(crate) unsafe fn store_u8_rows_x4_wide<const CN: usize>(
     }
 }
 
-#[cfg(feature = "rdm")]
-#[inline(always)]
-pub(crate) unsafe fn store_u8_s32_x5<const CN: usize>(
-    dst_ptr: (*mut u8, *mut u8, *mut u8, *mut u8, *mut u8),
-    regi: int32x4x4_t,
-    add: int32x4_t,
-) {
-    unsafe {
-        let s16_0 = vreinterpret_u16_s16(vqmovn_s32(regi.0));
-        let s16_1 = vreinterpret_u16_s16(vqmovn_s32(regi.1));
-        let s16_2 = vreinterpret_u16_s16(vqmovn_s32(regi.2));
-        let s16_3 = vreinterpret_u16_s16(vqmovn_s32(regi.3));
-        let s16_4 = vreinterpret_u16_s16(vqmovn_s32(add));
-        let u16_f_0 = vcombine_u16(s16_0, s16_0);
-        let u16_f_1 = vcombine_u16(s16_1, s16_1);
-        let u16_f_2 = vcombine_u16(s16_2, s16_2);
-        let u16_f_3 = vcombine_u16(s16_3, s16_3);
-        let u16_f_4 = vcombine_u16(s16_4, s16_4);
-        let v8_0 = vqmovn_u16(u16_f_0);
-        let v8_1 = vqmovn_u16(u16_f_1);
-        let v8_2 = vqmovn_u16(u16_f_2);
-        let v8_3 = vqmovn_u16(u16_f_3);
-        let v8_4 = vqmovn_u16(u16_f_4);
-        if CN == 4 {
-            vst1_lane_u32::<0>(dst_ptr.0 as *mut u32, vreinterpret_u32_u8(v8_0));
-            vst1_lane_u32::<0>(dst_ptr.1 as *mut u32, vreinterpret_u32_u8(v8_1));
-            vst1_lane_u32::<0>(dst_ptr.2 as *mut u32, vreinterpret_u32_u8(v8_2));
-            vst1_lane_u32::<0>(dst_ptr.3 as *mut u32, vreinterpret_u32_u8(v8_3));
-            vst1_lane_u32::<0>(dst_ptr.4 as *mut u32, vreinterpret_u32_u8(v8_4));
-        } else if CN == 3 {
-            vst1_lane_u16::<0>(dst_ptr.0 as *mut u16, vreinterpret_u16_u8(v8_0));
-            vst1_lane_u8::<2>(dst_ptr.0.add(2), v8_0);
-            vst1_lane_u16::<0>(dst_ptr.1 as *mut u16, vreinterpret_u16_u8(v8_1));
-            vst1_lane_u8::<2>(dst_ptr.1.add(2), v8_1);
-            vst1_lane_u16::<0>(dst_ptr.2 as *mut u16, vreinterpret_u16_u8(v8_2));
-            vst1_lane_u8::<2>(dst_ptr.2.add(2), v8_2);
-            vst1_lane_u16::<0>(dst_ptr.3 as *mut u16, vreinterpret_u16_u8(v8_3));
-            vst1_lane_u8::<2>(dst_ptr.3.add(2), v8_3);
-            vst1_lane_u16::<0>(dst_ptr.4 as *mut u16, vreinterpret_u16_u8(v8_4));
-            vst1_lane_u8::<2>(dst_ptr.4.add(2), v8_4);
-        } else if CN == 2 {
-            vst1_lane_u16::<0>(dst_ptr.0 as *mut u16, vreinterpret_u16_u8(v8_0));
-            vst1_lane_u16::<0>(dst_ptr.1 as *mut u16, vreinterpret_u16_u8(v8_1));
-            vst1_lane_u16::<0>(dst_ptr.2 as *mut u16, vreinterpret_u16_u8(v8_2));
-            vst1_lane_u16::<0>(dst_ptr.3 as *mut u16, vreinterpret_u16_u8(v8_3));
-            vst1_lane_u16::<0>(dst_ptr.4 as *mut u16, vreinterpret_u16_u8(v8_4));
-        } else {
-            vst1_lane_u8::<0>(dst_ptr.0, v8_0);
-            vst1_lane_u8::<0>(dst_ptr.1, v8_1);
-            vst1_lane_u8::<0>(dst_ptr.2, v8_2);
-            vst1_lane_u8::<0>(dst_ptr.3, v8_3);
-            vst1_lane_u8::<0>(dst_ptr.4, v8_4);
-        }
-    }
-}
-
-/// [store_u8_s32_x5] for pixels that each have another pixel after them in their
-/// row: a 3 channel pixel is written as 4 bytes, the 4th landing on the next
-/// pixel's first byte, which the caller must write after this.
-///
-/// # Safety
-///
-/// For `CN == 3` each pointer must be valid for writing 4 bytes.
-#[cfg(feature = "rdm")]
-#[inline(always)]
-pub(crate) unsafe fn store_u8_s32_x5_wide<const CN: usize>(
-    dst_ptr: (*mut u8, *mut u8, *mut u8, *mut u8, *mut u8),
-    regi: int32x4x4_t,
-    add: int32x4_t,
-) {
-    unsafe {
-        if CN == 3 {
-            store_u8_s32_x5::<4>(dst_ptr, regi, add)
-        } else {
-            store_u8_s32_x5::<CN>(dst_ptr, regi, add)
-        }
-    }
-}
-
 #[inline(always)]
 pub(crate) unsafe fn store_u8_u32<const CN: usize>(dst_ptr: *mut u8, regi: uint32x4_t) {
     unsafe {
@@ -571,14 +475,6 @@ pub(crate) fn vmulq_u16_low_s32(a: uint16x8_t, b: int32x4_t) -> int32x4_t {
 }
 
 #[inline(always)]
-pub(crate) fn vmulq_s32_f32(a: int32x4_t, b: float32x4_t) -> int32x4_t {
-    unsafe {
-        let cvt = vcvtq_f32_s32(a);
-        vcvtaq_s32_f32(vmulq_f32(cvt, b))
-    }
-}
-
-#[inline(always)]
 pub fn load_u8_u16<const CN: usize>(ptr: *const u8) -> uint16x4_t {
     unsafe {
         if CN == 4 {
@@ -614,11 +510,6 @@ pub(crate) unsafe fn load_u8_u16_wide<const CN: usize>(ptr: *const u8) -> uint16
     } else {
         load_u8_u16::<CN>(ptr)
     }
-}
-
-#[inline(always)]
-pub(crate) fn vmulq_by_3_s32(k: int32x4_t) -> int32x4_t {
-    unsafe { vaddq_s32(vshlq_n_s32::<1>(k), k) }
 }
 
 #[inline(always)]
@@ -821,65 +712,6 @@ pub(crate) unsafe fn store_u16x4_wide<const CN: usize>(dst_ptr: *mut u16, a0: ui
 }
 
 #[inline(always)]
-pub(crate) unsafe fn store_u16_s32_x4<const CN: usize>(
-    dst_ptr: (*mut u16, *mut u16, *mut u16, *mut u16),
-    regi: int32x4x4_t,
-) {
-    unsafe {
-        let a0 = vqmovun_s32(regi.0);
-        let a1 = vqmovun_s32(regi.1);
-        let a2 = vqmovun_s32(regi.2);
-        let a3 = vqmovun_s32(regi.3);
-        if CN == 4 {
-            vst1_u16(dst_ptr.0, a0);
-            vst1_u16(dst_ptr.1, a1);
-            vst1_u16(dst_ptr.2, a2);
-            vst1_u16(dst_ptr.3, a3);
-        } else if CN == 3 {
-            vst1_lane_u32::<0>(dst_ptr.0 as *mut _, vreinterpret_u32_u16(a0));
-            vst1_lane_u16::<2>(dst_ptr.0.add(2) as *mut _, a0);
-            vst1_lane_u32::<0>(dst_ptr.1 as *mut _, vreinterpret_u32_u16(a1));
-            vst1_lane_u16::<2>(dst_ptr.1.add(2) as *mut _, a1);
-            vst1_lane_u32::<0>(dst_ptr.2 as *mut _, vreinterpret_u32_u16(a2));
-            vst1_lane_u16::<2>(dst_ptr.2.add(2) as *mut _, a2);
-            vst1_lane_u32::<0>(dst_ptr.3 as *mut _, vreinterpret_u32_u16(a3));
-            vst1_lane_u16::<2>(dst_ptr.3.add(2) as *mut _, a3);
-        } else if CN == 2 {
-            vst1_lane_u32::<0>(dst_ptr.0 as *mut _, vreinterpret_u32_u16(a0));
-            vst1_lane_u32::<0>(dst_ptr.1 as *mut _, vreinterpret_u32_u16(a1));
-            vst1_lane_u32::<0>(dst_ptr.2 as *mut _, vreinterpret_u32_u16(a2));
-            vst1_lane_u32::<0>(dst_ptr.3 as *mut _, vreinterpret_u32_u16(a3));
-        } else {
-            vst1_lane_u16::<0>(dst_ptr.0 as *mut _, a0);
-            vst1_lane_u16::<0>(dst_ptr.1 as *mut _, a1);
-            vst1_lane_u16::<0>(dst_ptr.2 as *mut _, a2);
-            vst1_lane_u16::<0>(dst_ptr.3 as *mut _, a3);
-        }
-    }
-}
-
-/// [store_u16_s32_x4] for pixels that have another pixel after them in their row: a 3
-/// channel pixel is written as 4 values, the 4th landing on the next pixel's
-/// first one, which the caller must write after this.
-///
-/// # Safety
-///
-/// For `CN == 3` every pointer must be valid for writing 4 values.
-#[inline(always)]
-pub(crate) unsafe fn store_u16_s32_x4_wide<const CN: usize>(
-    dst_ptr: (*mut u16, *mut u16, *mut u16, *mut u16),
-    regi: int32x4x4_t,
-) {
-    unsafe {
-        if CN == 3 {
-            store_u16_s32_x4::<4>(dst_ptr, regi)
-        } else {
-            store_u16_s32_x4::<CN>(dst_ptr, regi)
-        }
-    }
-}
-
-#[inline(always)]
 pub(crate) unsafe fn store_u16_u32_x4<const CN: usize>(
     dst_ptr: (*mut u16, *mut u16, *mut u16, *mut u16),
     regi: uint32x4x4_t,
@@ -1001,6 +833,39 @@ pub(crate) unsafe fn store_u16_s32_x5_wide<const CN: usize>(
             store_u16_s32_x5::<4>(dst_ptr, regi, add)
         } else {
             store_u16_s32_x5::<CN>(dst_ptr, regi, add)
+        }
+    }
+}
+
+/// `v / div` rounded down, for the `div` of `by` and each `v` from 0 to its
+/// top, by the form `FORM` of [SumDivider](crate::reciprocal::SumDivider),
+/// which `by` has to have.
+#[inline(always)]
+pub(crate) unsafe fn vdivq_s32<const FORM: u8>(
+    v: int32x4_t,
+    by: crate::reciprocal::SumDivider,
+) -> int32x4_t {
+    use crate::reciprocal::{FULL, SHORT, UNSIGNED};
+    unsafe {
+        if FORM == UNSIGNED {
+            let v = vreinterpretq_u32_s32(v);
+            let lo = vmull_n_u32(vget_low_u32(v), by.full.multiplier);
+            let hi = vmull_high_n_u32(v, by.full.multiplier);
+            let high = vuzp2q_u32(vreinterpretq_u32_u64(lo), vreinterpretq_u32_u64(hi));
+            vreinterpretq_s32_u32(vshlq_u32(high, vdupq_n_s32(32 - by.full.shift as i32)))
+        } else if FORM == FULL {
+            // the multiplier is 2³¹ and a rest under it: `v * rest / 2³¹`,
+            // then half of that and `v` is the product over 2³²
+            let rest = vqdmulhq_n_s32(v, (by.full.multiplier - (1 << 31)) as i32);
+            let high = vhaddq_u32(vreinterpretq_u32_s32(v), vreinterpretq_u32_s32(rest));
+            vreinterpretq_s32_u32(vshlq_u32(high, vdupq_n_s32(32 - by.full.shift as i32)))
+        } else {
+            let high = vqdmulhq_n_s32(v, by.high);
+            if FORM == SHORT {
+                vshlq_s32(high, vdupq_n_s32(-(by.high_shift as i32)))
+            } else {
+                high
+            }
         }
     }
 }

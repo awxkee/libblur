@@ -30,10 +30,13 @@ use std::arch::aarch64::*;
 
 use crate::EdgeMode;
 use crate::edge_mode::clamp_edge;
-use crate::neon::fast_gaussian_next_f32::NeonF32x4;
 use crate::neon::{load_f32_fast, store_f32};
 use crate::unsafe_slice::UnsafeSlice;
 use crate::util::{ScratchBuffer, fast_gaussian_ring};
+
+#[repr(C, align(16))]
+#[derive(Copy, Clone, Default)]
+pub(crate) struct NeonF32x4(pub(crate) [f32; 4]);
 
 pub(crate) fn fg_horizontal_pass_neon_f32<const CN: usize>(
     bytes: &UnsafeSlice<f32>,

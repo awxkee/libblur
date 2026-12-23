@@ -51,6 +51,7 @@ macro_rules! sse_row_simd {
             type I16 = __m128i;
             type I32 = __m128i;
             type F32 = __m128;
+            type F64 = __m128d;
 
             #[inline(always)]
             unsafe fn run<R>(f: impl FnOnce() -> R) -> R {
@@ -207,18 +208,16 @@ macro_rules! sse_row_simd {
             }
 
             #[inline(always)]
-            unsafe fn scale_i32(v: __m128i, scale: f32) -> __m128i {
-                unsafe { _mm_cvtps_epi32(_mm_mul_ps(_mm_cvtepi32_ps(v), _mm_set1_ps(scale))) }
+            unsafe fn div_i32<const FORM: u8>(
+                v: __m128i,
+                by: crate::reciprocal::SumDivider,
+            ) -> __m128i {
+                unsafe { crate::sse::_mm_div_epi32::<FORM>(v, by) }
             }
 
             #[inline(always)]
-            unsafe fn trunc_scale_i32(v: __m128i, scale: f32) -> __m128i {
-                unsafe { _mm_cvttps_epi32(_mm_mul_ps(_mm_cvtepi32_ps(v), _mm_set1_ps(scale))) }
-            }
-
-            #[inline(always)]
-            unsafe fn mul_i32_n(v: __m128i, n: i32) -> __m128i {
-                unsafe { _mm_mullo_epi32(v, _mm_set1_epi32(n)) }
+            fn divides_by(by: &crate::reciprocal::SumDivider, form: u8) -> bool {
+                form == crate::reciprocal::FULL || by.has_float
             }
 
             #[inline(always)]
@@ -252,11 +251,6 @@ macro_rules! sse_row_simd {
             }
 
             #[inline(always)]
-            unsafe fn neg_f32(a: __m128) -> __m128 {
-                unsafe { _mm_xor_ps(a, _mm_set1_ps(-0.0)) }
-            }
-
-            #[inline(always)]
             unsafe fn fma_f32(a: __m128, b: __m128, c: __m128) -> __m128 {
                 // the kernels check `FMA` when they are made
                 if $fma {
@@ -264,6 +258,46 @@ macro_rules! sse_row_simd {
                 } else {
                     unreachable!()
                 }
+            }
+
+            #[inline(always)]
+            unsafe fn widen_f32(v: __m128) -> [__m128d; 2] {
+                unsafe { [_mm_cvtps_pd(v), _mm_cvtps_pd(_mm_movehl_ps(v, v))] }
+            }
+
+            #[inline(always)]
+            unsafe fn narrow_f64(v: [__m128d; 2]) -> __m128 {
+                unsafe { _mm_movelh_ps(_mm_cvtpd_ps(v[0]), _mm_cvtpd_ps(v[1])) }
+            }
+
+            #[inline(always)]
+            unsafe fn load_f64(p: *const f64) -> __m128d {
+                unsafe { _mm_loadu_pd(p) }
+            }
+
+            #[inline(always)]
+            unsafe fn store_f64(p: *mut f64, v: __m128d) {
+                unsafe { _mm_storeu_pd(p, v) }
+            }
+
+            #[inline(always)]
+            unsafe fn splat_f64(v: f64) -> __m128d {
+                unsafe { _mm_set1_pd(v) }
+            }
+
+            #[inline(always)]
+            unsafe fn add_f64(a: __m128d, b: __m128d) -> __m128d {
+                unsafe { _mm_add_pd(a, b) }
+            }
+
+            #[inline(always)]
+            unsafe fn sub_f64(a: __m128d, b: __m128d) -> __m128d {
+                unsafe { _mm_sub_pd(a, b) }
+            }
+
+            #[inline(always)]
+            unsafe fn mul_f64(a: __m128d, b: __m128d) -> __m128d {
+                unsafe { _mm_mul_pd(a, b) }
             }
 
             #[cfg(feature = "nightly_f16")]

@@ -72,7 +72,7 @@ pub fn fast_bilateral_filter_image(
                 range_sigma,
                 threading_policy,
             )
-            .unwrap();
+            .ok()?;
 
             let new_gray_image = GrayImage::from_raw(
                 gray.width(),
@@ -110,7 +110,7 @@ pub fn fast_bilateral_filter_image(
                 range_sigma,
                 threading_policy,
             )
-            .unwrap();
+            .ok()?;
 
             let new_gray_image = GrayAlphaImage::from_raw(
                 luma_alpha_image.width(),
@@ -140,7 +140,7 @@ pub fn fast_bilateral_filter_image(
                 range_sigma,
                 threading_policy,
             )
-            .unwrap();
+            .ok()?;
 
             let new_rgb_image = RgbImage::from_raw(
                 rgb_image.width(),
@@ -170,7 +170,7 @@ pub fn fast_bilateral_filter_image(
                 range_sigma,
                 threading_policy,
             )
-            .unwrap();
+            .ok()?;
             let new_rgba_image = RgbaImage::from_raw(
                 rgba_image.width(),
                 rgba_image.height(),
@@ -196,7 +196,7 @@ pub fn fast_bilateral_filter_image(
                 range_sigma,
                 threading_policy,
             )
-            .unwrap();
+            .ok()?;
 
             let new_rgb_image = ImageBuffer::<Luma<u16>, Vec<u16>>::from_raw(
                 luma_16.width(),
@@ -234,7 +234,7 @@ pub fn fast_bilateral_filter_image(
                 range_sigma,
                 threading_policy,
             )
-            .unwrap();
+            .ok()?;
 
             let new_gray_image = ImageBuffer::<LumaA<u16>, Vec<u16>>::from_raw(
                 gray_alpha_16.width(),
@@ -264,7 +264,7 @@ pub fn fast_bilateral_filter_image(
                 range_sigma,
                 threading_policy,
             )
-            .unwrap();
+            .ok()?;
 
             let new_rgb_image = ImageBuffer::<Rgb<u16>, Vec<u16>>::from_raw(
                 rgb_16_image.width(),
@@ -294,7 +294,7 @@ pub fn fast_bilateral_filter_image(
                 range_sigma,
                 threading_policy,
             )
-            .unwrap();
+            .ok()?;
 
             let new_rgb_image = ImageBuffer::<Rgba<u16>, Vec<u16>>::from_raw(
                 rgba_16_image.width(),
@@ -324,7 +324,7 @@ pub fn fast_bilateral_filter_image(
                 range_sigma,
                 threading_policy,
             )
-            .unwrap();
+            .ok()?;
 
             let new_rgb_image = Rgb32FImage::from_raw(
                 rgb_image_f32.width(),
@@ -354,7 +354,7 @@ pub fn fast_bilateral_filter_image(
                 range_sigma,
                 threading_policy,
             )
-            .unwrap();
+            .ok()?;
 
             let new_rgb_image = Rgba32FImage::from_raw(
                 rgba_image_f32.width(),

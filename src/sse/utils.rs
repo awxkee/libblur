@@ -705,3 +705,26 @@ pub(crate) unsafe fn store_u8_rows_x4_wide<const CN: usize>(
         }
     }
 }
+
+/// `v / div` rounded down, for the `div` of `by` and each `v` from 0 to its
+/// top, by the form `FORM` of [SumDivider](crate::reciprocal::SumDivider),
+/// which `by` has to have.
+#[inline(always)]
+pub(crate) unsafe fn _mm_div_epi32<const FORM: u8>(
+    v: __m128i,
+    by: crate::reciprocal::SumDivider,
+) -> __m128i {
+    unsafe {
+        if FORM == crate::reciprocal::FULL {
+            // the products of the even and of the odd elements; their high
+            // halves side by side are the products over 2³²
+            let m = _mm_set1_epi32(by.full.multiplier as i32);
+            let even = _mm_srli_epi64::<32>(_mm_mul_epu32(v, m));
+            let odd = _mm_mul_epu32(_mm_srli_epi64::<32>(v), m);
+            let high = _mm_blend_epi16::<0xCC>(even, odd);
+            _mm_srl_epi32(high, _mm_cvtsi32_si128(by.full.shift as i32 - 32))
+        } else {
+            _mm_cvttps_epi32(_mm_mul_ps(_mm_cvtepi32_ps(v), _mm_set1_ps(by.float)))
+        }
+    }
+}

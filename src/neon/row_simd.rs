@@ -26,8 +26,6 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
-#[cfg(feature = "rdm")]
-use crate::row_simd::Finish;
 use crate::row_simd::{RowSimd, RowSimdLarge};
 #[cfg(feature = "nightly_f16")]
 use core::f16;
@@ -46,6 +44,7 @@ impl RowSimd for Neon {
     type I16 = int16x8_t;
     type I32 = int32x4_t;
     type F32 = float32x4_t;
+    type F64 = float64x2_t;
 
     #[inline(always)]
     unsafe fn run<R>(f: impl FnOnce() -> R) -> R {
@@ -222,18 +221,17 @@ impl RowSimd for Neon {
     }
 
     #[inline(always)]
-    unsafe fn scale_i32(v: int32x4_t, scale: f32) -> int32x4_t {
-        unsafe { vcvtaq_s32_f32(vmulq_n_f32(vcvtq_f32_s32(v), scale)) }
+    unsafe fn div_i32<const FORM: u8>(
+        v: int32x4_t,
+        by: crate::reciprocal::SumDivider,
+    ) -> int32x4_t {
+        unsafe { crate::neon::vdivq_s32::<FORM>(v, by) }
     }
 
     #[inline(always)]
-    unsafe fn trunc_scale_i32(v: int32x4_t, scale: f32) -> int32x4_t {
-        unsafe { vcvtq_s32_f32(vmulq_n_f32(vcvtq_f32_s32(v), scale)) }
-    }
-
-    #[inline(always)]
-    unsafe fn mul_i32_n(v: int32x4_t, n: i32) -> int32x4_t {
-        unsafe { vmulq_n_s32(v, n) }
+    fn divides_by(by: &crate::reciprocal::SumDivider, form: u8) -> bool {
+        use crate::reciprocal::{FULL, SHORT, UNSIGNED};
+        matches!(form, FULL | UNSIGNED) || (by.has_high && (form == SHORT || by.high_shift == 0))
     }
 
     #[inline(always)]
@@ -267,13 +265,48 @@ impl RowSimd for Neon {
     }
 
     #[inline(always)]
-    unsafe fn neg_f32(a: float32x4_t) -> float32x4_t {
-        unsafe { vnegq_f32(a) }
+    unsafe fn fma_f32(a: float32x4_t, b: float32x4_t, c: float32x4_t) -> float32x4_t {
+        unsafe { vfmaq_f32(c, a, b) }
     }
 
     #[inline(always)]
-    unsafe fn fma_f32(a: float32x4_t, b: float32x4_t, c: float32x4_t) -> float32x4_t {
-        unsafe { vfmaq_f32(c, a, b) }
+    unsafe fn widen_f32(v: float32x4_t) -> [float64x2_t; 2] {
+        unsafe { [vcvt_f64_f32(vget_low_f32(v)), vcvt_high_f64_f32(v)] }
+    }
+
+    #[inline(always)]
+    unsafe fn narrow_f64(v: [float64x2_t; 2]) -> float32x4_t {
+        unsafe { vcvt_high_f32_f64(vcvt_f32_f64(v[0]), v[1]) }
+    }
+
+    #[inline(always)]
+    unsafe fn load_f64(p: *const f64) -> float64x2_t {
+        unsafe { vld1q_f64(p) }
+    }
+
+    #[inline(always)]
+    unsafe fn store_f64(p: *mut f64, v: float64x2_t) {
+        unsafe { vst1q_f64(p, v) }
+    }
+
+    #[inline(always)]
+    unsafe fn splat_f64(v: f64) -> float64x2_t {
+        unsafe { vdupq_n_f64(v) }
+    }
+
+    #[inline(always)]
+    unsafe fn add_f64(a: float64x2_t, b: float64x2_t) -> float64x2_t {
+        unsafe { vaddq_f64(a, b) }
+    }
+
+    #[inline(always)]
+    unsafe fn sub_f64(a: float64x2_t, b: float64x2_t) -> float64x2_t {
+        unsafe { vsubq_f64(a, b) }
+    }
+
+    #[inline(always)]
+    unsafe fn mul_f64(a: float64x2_t, b: float64x2_t) -> float64x2_t {
+        unsafe { vmulq_f64(a, b) }
     }
 
     #[cfg(feature = "nightly_f16")]
@@ -306,11 +339,6 @@ impl RowSimdLarge for Neon {
     }
 
     #[inline(always)]
-    unsafe fn add_i64(a: [int64x2_t; 2], b: [int64x2_t; 2]) -> [int64x2_t; 2] {
-        unsafe { [vaddq_s64(a[0], b[0]), vaddq_s64(a[1], b[1])] }
-    }
-
-    #[inline(always)]
     unsafe fn add_i32_i64(acc: [int64x2_t; 2], v: int32x4_t) -> [int64x2_t; 2] {
         unsafe {
             [
@@ -321,39 +349,14 @@ impl RowSimdLarge for Neon {
     }
 
     #[inline(always)]
-    unsafe fn scale_i64(v: [int64x2_t; 2], scale: f64) -> int32x4_t {
+    unsafe fn div_i64(v: [int64x2_t; 2], quarter: f64) -> int32x4_t {
         unsafe {
-            let lo = vcvtaq_s64_f64(vmulq_n_f64(vcvtq_f64_s64(v[0]), scale));
-            let hi = vcvtaq_s64_f64(vmulq_n_f64(vcvtq_f64_s64(v[1]), scale));
+            // 4 * v + 1: the shift leaves the one of the first operand
+            let one = vdupq_n_s64(1);
+            let (lo, hi) = (vsliq_n_s64::<2>(one, v[0]), vsliq_n_s64::<2>(one, v[1]));
+            let lo = vcvtaq_s64_f64(vmulq_n_f64(vcvtq_f64_s64(lo), quarter));
+            let hi = vcvtaq_s64_f64(vmulq_n_f64(vcvtq_f64_s64(hi), quarter));
             vreinterpretq_s32_u32(vcombine_u32(vqmovun_s64(lo), vqmovun_s64(hi)))
         }
-    }
-}
-
-/// A rounding Q0.31 multiply by `1 / radius^POWER`.
-#[cfg(feature = "rdm")]
-#[derive(Clone, Copy)]
-pub(crate) struct Q31<const POWER: u32> {
-    scale: i32,
-}
-
-#[cfg(feature = "rdm")]
-impl<const POWER: u32> Finish<Neon> for Q31<POWER> {
-    fn new(radius: u32) -> Self {
-        const Q: f64 = ((1i64 << 31i64) - 1) as f64;
-        let radius = radius as f64;
-        let weight = if POWER == 2 {
-            radius * radius
-        } else {
-            radius * radius * radius
-        };
-        Q31 {
-            scale: (Q / weight) as i32,
-        }
-    }
-
-    #[inline(always)]
-    unsafe fn apply(self, sum: int32x4_t) -> int32x4_t {
-        unsafe { vqrdmulhq_s32(sum, vdupq_n_s32(self.scale)) }
     }
 }

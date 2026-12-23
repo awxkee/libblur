@@ -26,7 +26,7 @@
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 use crate::EdgeMode;
-use crate::edge_mode::clamp_edge;
+use crate::fast_gaussian_rows::HorizontalTail;
 use crate::sse::utils::{load_u8_s32_fast, load_u8_s32_fast_wide};
 use crate::sse::{store_u8_u32, store_u8_u32_wide};
 use crate::unsafe_slice::UnsafeSlice;
@@ -50,15 +50,24 @@ pub(crate) fn fg_horizontal_pass_sse_u8<const CN: usize>(
     end: u32,
     edge_mode: EdgeMode,
 ) {
+    use crate::reciprocal::{FULL, SHORT, SumDivider};
+    // picked once for the pass: the loops are compiled for each form
+    let by = SumDivider::for_window(radius * radius, 255);
     unsafe {
-        fg_horizontal_pass_sse_u8_def::<CN>(
-            slice, stride, width, height, radius, start, end, edge_mode,
-        );
+        if by.has_float {
+            fg_horizontal_pass_sse_u8_def::<CN, SHORT>(
+                slice, stride, width, height, radius, start, end, edge_mode,
+            );
+        } else {
+            fg_horizontal_pass_sse_u8_def::<CN, FULL>(
+                slice, stride, width, height, radius, start, end, edge_mode,
+            );
+        }
     }
 }
 
 #[target_feature(enable = "sse4.1")]
-fn fg_horizontal_pass_sse_u8_def<const CN: usize>(
+fn fg_horizontal_pass_sse_u8_def<const CN: usize, const FORM: u8>(
     bytes: &UnsafeSlice<u8>,
     stride: u32,
     width: u32,
@@ -68,13 +77,13 @@ fn fg_horizontal_pass_sse_u8_def<const CN: usize>(
     end: u32,
     edge_mode: EdgeMode,
 ) {
-    fg_horizontal_pass_sse_u8_impl::<CN>(
+    fg_horizontal_pass_sse_u8_impl::<CN, FORM>(
         bytes, stride, width, height, radius, start, end, edge_mode,
     );
 }
 
 #[inline(always)]
-fn fg_horizontal_pass_sse_u8_impl<const CN: usize>(
+fn fg_horizontal_pass_sse_u8_impl<const CN: usize, const FORM: u8>(
     bytes: &UnsafeSlice<u8>,
     stride: u32,
     width: u32,
@@ -91,13 +100,14 @@ fn fg_horizontal_pass_sse_u8_impl<const CN: usize>(
         let initial_sum = ((radius * radius) >> 1) as i32;
 
         let radius_64 = radius as i64;
-        let width_wide = width as i64;
 
-        let v_weight = _mm_set1_ps(1f32 / (radius as f32 * radius as f32));
+        let scale = crate::reciprocal::SumDivider::for_window(radius * radius, 255);
 
         let mut yy = start;
+        let mut tail = HorizontalTail::<CN>::new(width, radius, edge_mode, 4);
 
         while yy + 4 <= height.min(end) {
+            let source = tail.rows::<4>(bytes, stride, yy);
             let mut diffs0 = _mm_setzero_si128();
             let mut diffs1 = _mm_setzero_si128();
             let mut diffs2 = _mm_setzero_si128();
@@ -120,20 +130,10 @@ fn fg_horizontal_pass_sse_u8_impl<const CN: usize>(
                 ($x:expr, $store:ident) => {{
                     let current_px = ($x as u32 * CN as u32) as usize;
 
-                    let ss0 = _mm_cvtepi32_ps(summs0);
-                    let ss1 = _mm_cvtepi32_ps(summs1);
-                    let ss2 = _mm_cvtepi32_ps(summs2);
-                    let ss3 = _mm_cvtepi32_ps(summs3);
-
-                    let r0 = _mm_mul_ps(ss0, v_weight);
-                    let r1 = _mm_mul_ps(ss1, v_weight);
-                    let r2 = _mm_mul_ps(ss2, v_weight);
-                    let r3 = _mm_mul_ps(ss3, v_weight);
-
-                    let prepared_px0 = _mm_cvtps_epi32(r0);
-                    let prepared_px1 = _mm_cvtps_epi32(r1);
-                    let prepared_px2 = _mm_cvtps_epi32(r2);
-                    let prepared_px3 = _mm_cvtps_epi32(r3);
+                    let prepared_px0 = crate::sse::_mm_div_epi32::<FORM>(summs0, scale);
+                    let prepared_px1 = crate::sse::_mm_div_epi32::<FORM>(summs1, scale);
+                    let prepared_px2 = crate::sse::_mm_div_epi32::<FORM>(summs2, scale);
+                    let prepared_px3 = crate::sse::_mm_div_epi32::<FORM>(summs3, scale);
 
                     $store::<CN>(bytes.get_ptr(current_y0 + current_px), prepared_px0);
                     $store::<CN>(bytes.get_ptr(current_y1 + current_px), prepared_px1);
@@ -167,16 +167,10 @@ fn fg_horizontal_pass_sse_u8_impl<const CN: usize>(
                 }};
             }
 
-            // Brings pixel `$px` of each row into the window at step `$x`, read with
-            // `$load`.
+            // Read the entering pixel from each row at step `$x`.
             macro_rules! enter {
-                ($x:expr, $px:expr, $load:ident) => {{
-                    let next_row_px = $px * CN;
-                    let s_ptr0 = bytes.get_ptr(current_y0 + next_row_px);
-                    let s_ptr1 = bytes.get_ptr(current_y1 + next_row_px);
-                    let s_ptr2 = bytes.get_ptr(current_y2 + next_row_px);
-                    let s_ptr3 = bytes.get_ptr(current_y3 + next_row_px);
-
+                ($x:expr, $ptrs:expr, $load:ident) => {{
+                    let [s_ptr0, s_ptr1, s_ptr2, s_ptr3] = $ptrs;
                     let pixel_color0 = $load::<CN>(s_ptr0);
                     let pixel_color1 = $load::<CN>(s_ptr1);
                     let pixel_color2 = $load::<CN>(s_ptr2);
@@ -202,15 +196,14 @@ fn fg_horizontal_pass_sse_u8_impl<const CN: usize>(
                 }};
             }
 
-            // Brings in the pixel the edge mode picks for step `$x`: read wide unless
-            // it is the last pixel of its row.
+            // Read RGB as four bytes only when another sample follows.
             macro_rules! enter_at_edge {
                 ($x:expr) => {{
-                    let next_row_x = clamp_edge!(edge_mode, $x + radius_64, 0, width_wide);
-                    if next_row_x < (width_wide - 1) as usize {
-                        enter!($x, next_row_x, load_u8_s32_fast_wide);
+                    let (pixels, wide) = source.edge($x);
+                    if wide {
+                        enter!($x, pixels, load_u8_s32_fast_wide);
                     } else {
-                        enter!($x, next_row_x, load_u8_s32_fast);
+                        enter!($x, pixels, load_u8_s32_fast);
                     }
                 }};
             }
@@ -243,15 +236,10 @@ fn fg_horizontal_pass_sse_u8_impl<const CN: usize>(
             // values: the 4th one read is ignored, and the 4th one written is the next
             // pixel's first, which is written next. It must not be the value read in
             // the same step, so the pixel coming in has to be at least 2 ahead.
-            let ahead = radius_64;
-            let inner = if ahead >= 2 {
-                (width_wide - 1 - ahead).max(0)
-            } else {
-                0
-            };
+            let inner = source.first_tail();
             for x in 0..inner {
                 emit!(x, store_u8_u32_wide);
-                enter!(x, (x + ahead) as usize, load_u8_s32_fast_wide);
+                enter!(x, source.interior(x), load_u8_s32_fast_wide);
             }
 
             // the window has reached the row's end
@@ -263,6 +251,7 @@ fn fg_horizontal_pass_sse_u8_impl<const CN: usize>(
         }
 
         for y in yy..height.min(end) {
+            let source = tail.rows::<1>(bytes, stride, y);
             let mut diffs = _mm_setzero_si128();
             let mut summs = _mm_set1_epi32(initial_sum);
 
@@ -273,8 +262,7 @@ fn fg_horizontal_pass_sse_u8_impl<const CN: usize>(
                 if x >= 0 {
                     let current_px = (x as u32 * CN as u32) as usize;
 
-                    let pixel_f32 = _mm_mul_ps(_mm_cvtepi32_ps(summs), v_weight);
-                    let pixel_u32 = _mm_cvtps_epi32(pixel_f32);
+                    let pixel_u32 = crate::sse::_mm_div_epi32::<FORM>(summs, scale);
 
                     let bytes_offset = current_y + current_px;
 
@@ -299,11 +287,7 @@ fn fg_horizontal_pass_sse_u8_impl<const CN: usize>(
                     diffs = _mm_sub_epi32(diffs, stored);
                 }
 
-                let next_row_y = (y as usize) * (stride as usize);
-                let next_row_x = clamp_edge!(edge_mode, x + radius_64, 0, width_wide);
-                let next_row_px = next_row_x * CN;
-
-                let s_ptr = bytes.get_ptr(next_row_y + next_row_px);
+                let ([s_ptr], _) = source.edge(x);
                 let pixel_color = load_u8_s32_fast::<CN>(s_ptr);
 
                 let arr_index = ((x + radius_64) & 1023) as usize;

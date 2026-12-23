@@ -26,11 +26,22 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
+use crate::stackblur::stack_blur_pass::worker_bounds;
 use crate::stackblur::{HorizontalStackBlurPass, StackBlurWorkingPass, VerticalStackBlurPass};
 use crate::unsafe_slice::UnsafeSlice;
 use crate::{AnisotropicRadius, BlurError, BlurImageMut, FastBlurChannels, ThreadingPolicy};
 
-const LARGE_RADIUS_CUTOFF: u32 = 135;
+#[path = "wide_u16.rs"]
+mod wide_u16;
+
+// A stack sums (radius + 1)² weights. For 16-bit samples this fits
+// signed 32 bits through radius 180 and unsigned 32 bits through 255.
+#[cfg(any(
+    all(target_arch = "aarch64", feature = "neon"),
+    all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"),
+    all(target_arch = "x86_64", feature = "avx")
+))]
+const MAX_SIMD_RADIUS: u32 = 255;
 
 fn stack_blur_worker_horizontal(
     slice: &UnsafeSlice<u16>,
@@ -51,13 +62,13 @@ fn stack_blur_worker_horizontal(
         thread: usize,
         thread_count: usize,
     ) {
-        if LARGE_RADIUS_CUTOFF > radius {
-            #[cfg(any(
-                all(target_arch = "aarch64", feature = "neon"),
-                all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"),
-                all(target_arch = "x86_64", feature = "avx")
-            ))]
-            if crate::stackblur::horizontal_u16::horizontal_u16::<N>(
+        #[cfg(any(
+            all(target_arch = "aarch64", feature = "neon"),
+            all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"),
+            all(target_arch = "x86_64", feature = "avx")
+        ))]
+        if radius <= MAX_SIMD_RADIUS
+            && crate::stackblur::horizontal_u16::horizontal_u16::<N>(
                 slice,
                 stride,
                 width,
@@ -65,14 +76,16 @@ fn stack_blur_worker_horizontal(
                 radius,
                 thread,
                 thread_count,
-            ) {
-                return;
-            }
+            )
+        {
+            return;
+        }
+        if radius < crate::reciprocal::U16_SIGNED_RADIUS {
             let executor = HorizontalStackBlurPass::<u16, i32, f32, N>::default();
             executor.pass(slice, stride, width, height, radius, thread, thread_count);
         } else {
-            let executor = HorizontalStackBlurPass::<u16, i64, f64, N>::default();
-            executor.pass(slice, stride, width, height, radius, thread, thread_count);
+            let (from, to) = worker_bounds(height, thread, thread_count);
+            wide_u16::horizontal::<N>(slice, stride as usize, width as usize, radius, from, to);
         }
     }
     match channels {
@@ -108,13 +121,13 @@ fn stack_blur_worker_vertical(
         thread: usize,
         thread_count: usize,
     ) {
-        if LARGE_RADIUS_CUTOFF > radius {
-            #[cfg(any(
-                all(target_arch = "aarch64", feature = "neon"),
-                all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"),
-                all(target_arch = "x86_64", feature = "avx")
-            ))]
-            if crate::stackblur::horizontal_u16::vertical_u16::<N>(
+        #[cfg(any(
+            all(target_arch = "aarch64", feature = "neon"),
+            all(any(target_arch = "x86_64", target_arch = "x86"), feature = "sse"),
+            all(target_arch = "x86_64", feature = "avx")
+        ))]
+        if radius <= MAX_SIMD_RADIUS
+            && crate::stackblur::horizontal_u16::vertical_u16::<N>(
                 slice,
                 stride,
                 width,
@@ -122,14 +135,23 @@ fn stack_blur_worker_vertical(
                 radius,
                 thread,
                 thread_count,
-            ) {
-                return;
-            }
+            )
+        {
+            return;
+        }
+        if radius < crate::reciprocal::U16_SIGNED_RADIUS {
             let executor = VerticalStackBlurPass::<u16, i32, f32, N>::default();
             executor.pass(slice, stride, width, height, radius, thread, thread_count);
         } else {
-            let executor = VerticalStackBlurPass::<u16, i64, f64, N>::default();
-            executor.pass(slice, stride, width, height, radius, thread, thread_count);
+            let (from, to) = worker_bounds(width, thread, thread_count);
+            wide_u16::vertical(
+                slice,
+                stride as usize,
+                height as usize,
+                radius,
+                from * N,
+                to * N,
+            );
         }
     }
     match channels {

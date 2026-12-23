@@ -28,13 +28,41 @@
 use crate::EdgeMode;
 use crate::edge_mode::clamp_edge;
 use crate::neon::fast_gaussian::NeonI32x4;
-use crate::neon::{load_u16_s32_fast, store_u16_s32_x5, store_u16x4, vmulq_s32_f32};
+use crate::neon::{load_u16_s32_fast, store_u16_s32_x5, store_u16x4, vdivq_s32};
 use crate::neon::{load_u16_s32_fast_wide, store_u16_s32_x5_wide};
 use crate::unsafe_slice::UnsafeSlice;
 use crate::util::ScratchBuffer;
 use std::arch::aarch64::*;
 
+/// Picks the form of the division once for the pass: the loops are compiled
+/// for each.
 pub(crate) fn fg_horizontal_pass_neon_u16<const CN: usize>(
+    bytes: &UnsafeSlice<u16>,
+    stride: u32,
+    width: u32,
+    height: u32,
+    radius: u32,
+    start: u32,
+    end: u32,
+    edge_mode: EdgeMode,
+) {
+    use crate::reciprocal::{FULL, SHORT, SumDivider, U16_SIGNED_RADIUS, UNSIGNED};
+    if radius > U16_SIGNED_RADIUS {
+        fg_horizontal_pass_neon_u16_form::<CN, UNSIGNED>(
+            bytes, stride, width, height, radius, start, end, edge_mode,
+        )
+    } else if SumDivider::for_window(radius * radius, 65535).has_high {
+        fg_horizontal_pass_neon_u16_form::<CN, SHORT>(
+            bytes, stride, width, height, radius, start, end, edge_mode,
+        )
+    } else {
+        fg_horizontal_pass_neon_u16_form::<CN, FULL>(
+            bytes, stride, width, height, radius, start, end, edge_mode,
+        )
+    }
+}
+
+fn fg_horizontal_pass_neon_u16_form<const CN: usize, const FORM: u8>(
     bytes: &UnsafeSlice<u16>,
     stride: u32,
     width: u32,
@@ -48,11 +76,10 @@ pub(crate) fn fg_horizontal_pass_neon_u16<const CN: usize>(
         let mut buffer = ScratchBuffer::<[NeonI32x4; 5], 1024>::new(1024);
         let buffer = buffer.as_mut_slice();
 
-        let initial_sum = ((radius * radius) >> 1) as i32;
+        let (scale, initial_sum) = crate::reciprocal::SumDivider::for_square(radius, 65535);
 
         let radius_64 = radius as i64;
         let width_wide = width as i64;
-        let v_weight = vdupq_n_f32((1f64 / (radius as f64 * radius as f64)) as f32);
 
         let mut yy = start;
 
@@ -82,23 +109,11 @@ pub(crate) fn fg_horizontal_pass_neon_u16<const CN: usize>(
                 ($x:expr, $store:ident) => {{
                     let current_px = $x as usize * CN;
 
-                    let c0 = vcvtq_f32_s32(summs0);
-                    let c1 = vcvtq_f32_s32(summs1);
-                    let c2 = vcvtq_f32_s32(summs2);
-                    let c3 = vcvtq_f32_s32(summs3);
-                    let c4 = vcvtq_f32_s32(summs4);
-
-                    let p0 = vmulq_f32(c0, v_weight);
-                    let p1 = vmulq_f32(c1, v_weight);
-                    let p2 = vmulq_f32(c2, v_weight);
-                    let p3 = vmulq_f32(c3, v_weight);
-                    let p4 = vmulq_f32(c4, v_weight);
-
-                    let prepared_px0 = vcvtaq_s32_f32(p0);
-                    let prepared_px1 = vcvtaq_s32_f32(p1);
-                    let prepared_px2 = vcvtaq_s32_f32(p2);
-                    let prepared_px3 = vcvtaq_s32_f32(p3);
-                    let prepared_px4 = vcvtaq_s32_f32(p4);
+                    let prepared_px0 = vdivq_s32::<FORM>(summs0, scale);
+                    let prepared_px1 = vdivq_s32::<FORM>(summs1, scale);
+                    let prepared_px2 = vdivq_s32::<FORM>(summs2, scale);
+                    let prepared_px3 = vdivq_s32::<FORM>(summs3, scale);
+                    let prepared_px4 = vdivq_s32::<FORM>(summs4, scale);
 
                     let dst_ptr0 = bytes.get_ptr(current_y0 + current_px);
                     let dst_ptr1 = bytes.get_ptr(current_y1 + current_px);
@@ -267,7 +282,7 @@ pub(crate) fn fg_horizontal_pass_neon_u16<const CN: usize>(
                 if x >= 0 {
                     let current_px = (x as u32 * CN as u32) as usize;
 
-                    let prepared_px_s32 = vreinterpretq_u32_s32(vmulq_s32_f32(summs, v_weight));
+                    let prepared_px_s32 = vreinterpretq_u32_s32(vdivq_s32::<FORM>(summs, scale));
                     let prepared_u16 = vqmovn_u32(prepared_px_s32);
 
                     let bytes_offset = current_y + current_px;

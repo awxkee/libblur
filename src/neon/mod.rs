@@ -32,41 +32,21 @@ mod fast_gaussian;
 mod fast_gaussian_f16;
 mod fast_gaussian_f32;
 mod fast_gaussian_next;
-#[cfg(feature = "nightly_f16")]
-mod fast_gaussian_next_f16;
-mod fast_gaussian_next_f32;
-#[cfg(feature = "rdm")]
-mod fast_gaussian_next_q0_31;
 mod fast_gaussian_next_u16;
-mod fast_gaussian_next_u16_large;
-#[cfg(feature = "rdm")]
-mod fast_gaussian_next_u16_q0_31;
-#[cfg(feature = "rdm")]
-mod fast_gaussian_q0_31;
 mod fast_gaussian_u16;
 mod median;
 mod row_simd;
 mod utils;
 
-pub(crate) use fast_gaussian::fg_horizontal_pass_neon_u8;
+pub(crate) use fast_gaussian::{fg_horizontal_pass_neon_u8, triangular_rows_u8};
 #[cfg(feature = "nightly_f16")]
 pub(crate) use fast_gaussian_f16::fg_horizontal_pass_neon_f16;
 pub(crate) use fast_gaussian_f32::fg_horizontal_pass_neon_f32;
 pub(crate) use fast_gaussian_next::fgn_horizontal_pass_neon_u8;
-#[cfg(feature = "nightly_f16")]
-pub(crate) use fast_gaussian_next_f16::fgn_horizontal_pass_neon_f16;
-pub(crate) use fast_gaussian_next_f32::fgn_horizontal_pass_neon_f32;
-#[cfg(feature = "rdm")]
-pub(crate) use fast_gaussian_next_q0_31::fgn_horizontal_pass_neon_u8_rdm;
-pub(crate) use fast_gaussian_next_u16::fgn_horizontal_pass_neon_u16;
-pub(crate) use fast_gaussian_next_u16_large::fgn_horizontal_pass_neon_u16_large_r;
-#[cfg(feature = "rdm")]
-pub(crate) use fast_gaussian_next_u16_q0_31::fgn_horizontal_pass_neon_u16_q0_31;
-#[cfg(feature = "rdm")]
-pub(crate) use fast_gaussian_q0_31::fg_horizontal_pass_neon_u8_rdm;
+pub(crate) use fast_gaussian_next_u16::{
+    fgn_horizontal_pass_neon_u8_large_r, fgn_horizontal_pass_neon_u16,
+};
 pub(crate) use fast_gaussian_u16::fg_horizontal_pass_neon_u16;
 pub(crate) use median::{median_blur_3x3, median_blur_5x5, median_blur_7x7};
 pub(crate) use row_simd::Neon;
-#[cfg(feature = "rdm")]
-pub(crate) use row_simd::Q31;
 pub(crate) use utils::*;

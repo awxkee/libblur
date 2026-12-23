@@ -110,6 +110,7 @@ mod motion_blur;
 #[cfg(all(target_arch = "aarch64", feature = "neon"))]
 mod neon;
 mod primitives;
+mod reciprocal;
 mod row_simd;
 mod safe_math;
 mod sobel;
