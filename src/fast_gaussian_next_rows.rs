@@ -1504,7 +1504,7 @@ where
     }
 
     unsafe fn step(&mut self, step: Step<T>, n: usize) {
-        unsafe { self.rows::<WRITE>(step, n) }
+        self.rows::<WRITE>(step, n)
     }
 
     unsafe fn step_pair(&mut self, first: Step<T>, second: Step<T>, n: usize) {

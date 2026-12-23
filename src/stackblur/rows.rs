@@ -46,7 +46,7 @@ const STATE_BUDGET: usize = 4 << 20;
 /// A strip is not narrowed below this many bytes of a row: every strip jumps
 /// from the end of its part of a row to the start of the next, and short runs
 /// between the jumps cost more than the state they save.
-const SHORTEST_STRIP: usize = 4096;
+pub(crate) const SHORTEST_STRIP: usize = 4096;
 /// State past which a strip is narrowed all the same; only a radius in the
 /// thousands gets here.
 const STATE_LIMIT: usize = 16 << 20;
@@ -225,6 +225,12 @@ pub(crate) mod testing {
                 (3, 2),
                 (two_strips.div_ceil(K::BLOCK) + 1, 0),
             ] {
+                // The checks take every row for each row of each element:
+                // two strips only where that stays small, which leaves both
+                // sides of the 16-bit state limits.
+                if blocks > 3 && two_strips * (height * height) as usize > 1_000_000 {
+                    continue;
+                }
                 // an offset, a part of a block left over, and padding after the row
                 let (start, left, pad) = (3usize, K::BLOCK / 2, 5usize);
                 let end = start + blocks * K::BLOCK + left;

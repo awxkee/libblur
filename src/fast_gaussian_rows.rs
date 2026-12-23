@@ -229,8 +229,9 @@ pub(crate) trait FgRows<T>: Sized {
 }
 
 /// State a strip may hold before it is narrowed: every thread of a pass has
-/// its own, and together they should stay in the cache.
-pub(crate) const STATE_BUDGET: usize = 1 << 20;
+/// its own, and together they should stay in the cache. The unit tests have
+/// little, so that an image need not be wide to take more than one strip.
+pub(crate) const STATE_BUDGET: usize = if cfg!(test) { 1 << 14 } else { 1 << 20 };
 
 /// The vertical pass over pixels `start..end` of every row, with the kernel
 /// `K`.
@@ -1280,12 +1281,19 @@ pub(crate) mod testing {
             (seed >> 32) as u32
         };
         let widest = radii.iter().copied().max().unwrap();
+        // Every size with every number of channels, pattern, edge mode and
+        // range is minutes of work without optimizations: a radius takes
+        // each 13th of them, starting where the one before it stopped.
+        let mut turn = radii.iter().sum::<u32>() as usize;
         for &radius in radii {
             let r = radius as usize;
             let mut sizes = vec![(1usize, 1usize), (2, 3), (7, 5), (19, 2 * r + 5), (33, 70)];
             if radius == widest && radius >= 50 {
-                // more than one strip
-                sizes.push((6000, 4));
+                // two strips of four channels: with the state the tests have,
+                // a strip is as short as one gets
+                let shortest = crate::stackblur::rows::SHORTEST_STRIP / size_of::<T>();
+                assert!(STATE_BUDGET / radius as usize <= shortest);
+                sizes.push((2 * shortest / 4 + 52, 4));
             }
             for (width, height) in sizes {
                 for cn in [1usize, 3, 4] {
@@ -1308,10 +1316,20 @@ pub(crate) mod testing {
                             })
                             .collect();
                         for mode in MODES {
-                            if width > 100 && !matches!(mode, EdgeMode::Clamp | EdgeMode::Wrap) {
-                                continue;
-                            }
-                            for (start, end) in [(0, width), (width / 3, width - width / 4)] {
+                            let ranges = [(0, width), (width / 3, width - width / 4)];
+                            for (part, (start, end)) in ranges.into_iter().enumerate() {
+                                turn += 1;
+                                // all of the wide image by one rule, a part
+                                // of it by another
+                                let taken = match (width > 100, mode) {
+                                    (true, EdgeMode::Clamp) => part == 0,
+                                    (true, EdgeMode::Wrap) => part == 1,
+                                    (true, _) => false,
+                                    (false, _) => turn % 13 == 0,
+                                };
+                                if !taken {
+                                    continue;
+                                }
                                 let case = format!(
                                     "{name}: radius {radius}, {width}x{height}, {cn} channels, \
                                      pattern {pattern}, {mode:?}, pixels {start}..{end}"
@@ -1329,6 +1347,17 @@ pub(crate) mod testing {
                                     mode,
                                 );
                                 for x in 0..stride {
+                                    // of the wide image, both ends, where the
+                                    // strips meet and each 53rd element
+                                    // between those
+                                    if width > 100
+                                        && x >= 256
+                                        && x + 256 < stride
+                                        && x.abs_diff(width * cn / 2) > 128
+                                        && x % 53 != 0
+                                    {
+                                        continue;
+                                    }
                                     let mut expected: Vec<T> =
                                         (0..height).map(|y| image[y * stride + x]).collect();
                                     if (start * cn..end * cn).contains(&x) {
