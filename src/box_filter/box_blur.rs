@@ -28,9 +28,10 @@
 use crate::channels_configuration::FastBlurChannels;
 use crate::primitives::PrimitiveCast;
 use crate::reciprocal::SumDivider;
+use crate::safe_math::SafeMul;
 use crate::to_storage::ToStorage;
 use crate::unsafe_slice::UnsafeSlice;
-use crate::util::{ScratchBuffer, check_slice_size};
+use crate::util::{ScratchBuffer, WorkerError, check_slice_size, try_vec};
 use crate::{BlurError, BlurImage, BlurImageMut, ThreadingPolicy};
 #[cfg(feature = "nightly_f16")]
 use core::f16;
@@ -1222,6 +1223,16 @@ struct RingContext<J, T> {
     rows: HorizontalRows<T>,
 }
 
+impl<J: Copy + Default, T: Copy + Default> RingContext<J, T> {
+    fn new(from: &HorizontalSource<'_, T>, ring_size: usize) -> Result<Self, BlurError> {
+        Ok(RingContext {
+            scratch: ScratchBuffer::try_new(from.row_len)?,
+            buffer: try_vec(T::default(), from.row_len.safe_mul(ring_size)?)?,
+            rows: HorizontalRows::new(from)?,
+        })
+    }
+}
+
 /// What the horizontal pass of a ring filter reads and how it runs.
 #[allow(clippy::type_complexity)]
 struct HorizontalSource<'a, T> {
@@ -1248,17 +1259,17 @@ struct HorizontalRows<T> {
 }
 
 impl<T: Copy + Default> HorizontalRows<T> {
-    fn new(from: &HorizontalSource<'_, T>) -> Self {
+    fn new(from: &HorizontalSource<'_, T>) -> Result<Self, BlurError> {
         let staged = if from.batch > 1 && from.height >= from.batch {
-            vec![T::default(); from.batch * from.row_len]
+            try_vec(T::default(), from.batch.safe_mul(from.row_len)?)?
         } else {
             Vec::new()
         };
-        HorizontalRows {
+        Ok(HorizontalRows {
             staged,
             first: 0,
             count: 0,
-        }
+        })
     }
 
     /// Return the slot of the entering row. The last row stays in the ring
@@ -1383,18 +1394,16 @@ where
     if thread_count > 1 {
         // At least a row a tile, when there are more threads than rows.
         let tile_size = (height as usize / thread_count).max(1);
+        let error = WorkerError::default();
         dst.tb_par_chunks_mut(dst_stride as usize * tile_size)
             .for_each_enumerated_with_context(
                 pool,
-                || {
-                    let ring_size = y_kernel_size + 1;
-                    RingContext {
-                        scratch: ScratchBuffer::<J, 4096>::new(working_stride),
-                        buffer: vec![T::default(); working_stride * ring_size],
-                        rows: HorizontalRows::new(&horizontal),
-                    }
-                },
+                || error.capture(RingContext::<J, T>::new(&horizontal, y_kernel_size + 1)),
                 |cy, ctx, dst_rows| {
+                    // Without its buffers a worker has nothing to do, the error is kept.
+                    let Some(ctx) = ctx else {
+                        return;
+                    };
                     let source_y = cy * tile_size;
 
                     let working_row = ctx.scratch.as_mut_slice();
@@ -1477,13 +1486,16 @@ where
                     }
                 },
             );
+        error.finish()?;
     } else {
-        let mut working_row_scratch = ScratchBuffer::<J, 4096>::new(working_stride);
-        let working_row = working_row_scratch.as_mut_slice();
         let ring_size = y_kernel_size + 1;
-        let mut buffer = vec![T::default(); working_stride * ring_size];
+        let RingContext {
+            mut scratch,
+            mut buffer,
+            mut rows,
+        } = RingContext::<J, T>::new(&horizontal, ring_size)?;
+        let working_row = scratch.as_mut_slice();
 
-        let mut rows = HorizontalRows::new(&horizontal);
         rows.fetch(&horizontal, 0, &mut buffer[..working_stride]);
 
         let half_kernel = y_kernel_size / 2;
@@ -1639,7 +1651,7 @@ where
             src, src_stride, dst, dst_stride, width, height, parameters, pool,
         );
     }
-    let mut transient: Vec<T> = vec![T::default(); working_stride * height as usize];
+    let mut transient = try_vec(T::default(), working_stride.safe_mul(height as usize)?)?;
     box_blur_horizontal_pass::<T, CN>(
         src,
         src_stride,
@@ -1881,8 +1893,10 @@ where
 {
     parameters.validate()?;
     let pool = novtb::ThreadPool::new(threading_policy.thread_count(width, height));
-    let mut transient: Vec<T> =
-        vec![T::from_u32(0).unwrap_or_default(); width as usize * height as usize * CN];
+    let mut transient: Vec<T> = try_vec(
+        T::default(),
+        (width as usize).safe_mul(height as usize)?.safe_mul(CN)?,
+    )?;
     let boxes_horizontal = create_box_gauss(parameters.x_sigma, 2);
     let boxes_vertical = create_box_gauss(parameters.y_sigma, 2);
     box_blur_impl::<T, CN>(
@@ -2097,7 +2111,7 @@ where
     parameters.validate()?;
     let pool = novtb::ThreadPool::new(threading_policy.thread_count(width, height));
     let working_stride = width as usize * CN;
-    let mut transient: Vec<T> = vec![T::default(); working_stride * height as usize];
+    let mut transient = try_vec(T::default(), working_stride.safe_mul(height as usize)?)?;
     let boxes_horizontal = create_box_gauss(parameters.x_sigma, 3);
     let boxes_vertical = create_box_gauss(parameters.y_sigma, 3);
     box_blur_impl::<T, CN>(

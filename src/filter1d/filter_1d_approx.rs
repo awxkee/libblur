@@ -45,7 +45,7 @@ use crate::filter1d::to_approx_storage::{ApproxLevel, ToApproxStorage};
 use crate::primitives::PrimitiveCast;
 use crate::safe_math::{SafeAdd, SafeMul};
 use crate::to_storage::ToStorage;
-use crate::util::{CowScratch, ScratchBuffer};
+use crate::util::{CowScratch, ScratchBuffer, WorkerError, try_vec};
 use crate::{BlurError, BlurImage, BlurImageMut, EdgeMode, EdgeMode2D, Scalar, ThreadingPolicy};
 use novtb::{ParallelZonedIterator, TbSliceMut};
 use num_traits::{Float, MulAdd};
@@ -180,34 +180,37 @@ where
     let pool = novtb::ThreadPool::new(thread_count as usize);
 
     let src_stride = spread_row_stride::<T>(image_size.width * N);
-    let mut transient_image = vec![T::default(); src_stride.safe_mul(image_size.height)?];
+    let mut transient_image = try_vec(T::default(), src_stride.safe_mul(image_size.height)?)?;
 
     let row_handler =
         T::get_row_handler_apr::<N>(is_row_kernel_symmetric, scanned_row_kernel.as_slice());
+    let error = WorkerError::default();
     transient_image
         .tb_par_chunks_exact_mut(src_stride)
         .for_each_enumerated_with_context(
             &pool,
             || {
                 let arena_width = image_size.width * N + pad_w * 2 * N;
-                let row = vec![T::default(); arena_width];
-                RowContext {
-                    arena: row,
-                    arena_width,
-                }
+                let arena = error.capture(try_vec(T::default(), arena_width))?;
+                Some(RowContext { arena, arena_width })
             },
             |y, ctx, dst_row| {
+                let Some(ctx) = ctx else {
+                    return;
+                };
                 let dst_row = &mut dst_row[..image_size.width * N];
                 let pad_w = scanned_row_kernel.len() / 2;
-                write_arena_row::<T, N>(
+                let written = write_arena_row::<T, N>(
                     &mut ctx.arena,
                     image,
                     y,
                     KernelShape::new(row_kernel.len(), 0),
                     edge_modes.horizontal,
                     border_constant,
-                )
-                .unwrap();
+                );
+                if error.capture(written).is_none() {
+                    return;
+                }
 
                 row_handler.single_row(
                     Arena::new(ctx.arena_width, 1, pad_w, 0, N),
@@ -217,6 +220,7 @@ where
                 );
             },
         );
+    error.finish()?;
 
     let transient_image_slice = transient_image.as_slice();
 
@@ -422,7 +426,7 @@ where
         );
     } else {
         let pad_w = row_kernel_len / 2;
-        let row = row_buffer.get_or_init(image_size.width * N + pad_w * 2 * N);
+        let row = row_buffer.get_or_init(image_size.width * N + pad_w * 2 * N)?;
         write_arena_row::<T, N>(
             row,
             image,
@@ -628,31 +632,38 @@ where
         Ok(())
     };
 
+    let ring_len = slot_stride.safe_mul(column_kernel_len)?;
     if thread_count > 1 {
+        let error = WorkerError::default();
         destination
             .projected_channels(N)
             .tb_par_chunks_mut(dest_stride * tile_size as usize)
             .for_each_enumerated_with_context(
                 &pool,
-                || RowContextSmall {
-                    scratch: ScratchBuffer::<T, 4096>::new(slot_stride * column_kernel_len),
-                    row_buffer: CowScratch::new(),
+                || {
+                    Some(RowContextSmall {
+                        scratch: error.capture(ScratchBuffer::<T, 4096>::try_new(ring_len))?,
+                        row_buffer: CowScratch::new(),
+                    })
                 },
                 |cy, ctx, dst_rows| {
+                    let Some(ctx) = ctx else {
+                        return;
+                    };
                     // the last row of the image is not padded to the full stride
                     let rows_count = dst_rows.len().div_ceil(dest_stride);
-                    filter_tile(
+                    error.capture(filter_tile(
                         cy * tile_size as usize,
                         rows_count,
                         dst_rows,
                         ctx.scratch.as_mut_slice(),
                         &mut ctx.row_buffer,
-                    )
-                    .unwrap();
+                    ));
                 },
             );
+        error.finish()?;
     } else {
-        let mut scratch_buffer = ScratchBuffer::<T, 4096>::new(slot_stride * column_kernel_len);
+        let mut scratch_buffer = ScratchBuffer::<T, 4096>::try_new(ring_len)?;
         let mut row_buffer: CowScratch<T, 4096> = CowScratch::new();
         filter_tile(
             0,

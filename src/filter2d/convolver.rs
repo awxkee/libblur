@@ -26,10 +26,12 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
+use crate::BlurError;
 use crate::edge_mode::{reflect_index, reflect_index_101};
 use crate::filter2d::fft_utils::fft_next_good_size_real;
 use crate::to_storage::ToStorage;
 use crate::unsafe_slice::UnsafeSlice;
+use crate::util::{WorkerError, try_vec};
 use crate::{BlurImageMut, EdgeMode, EdgeMode2D, FftNumber};
 use novtb::{ThreadPool, parallel_range_with_context};
 use num_complex::Complex;
@@ -159,7 +161,8 @@ where
         kernel: &[T],
         ker_rows: usize,
         ker_cols: usize,
-    ) where
+    ) -> Result<(), BlurError>
+    where
         T: ToStorage<K>,
     {
         assert_eq!(signal.len(), sig_rows * sig_cols);
@@ -173,9 +176,9 @@ where
         let tile_len = fft_rows * fft_cols;
         let complex_tile_len = fft_rows * ((fft_cols / 2) + 1);
 
-        let mut ker_spec = vec![Complex::new(T::zero(), T::zero()); complex_tile_len];
+        let mut ker_spec = try_vec(Complex::new(T::zero(), T::zero()), complex_tile_len)?;
         // Mirrored kernel: the linear convolution with it is the correlation `filter_2d` computes.
-        let mut ker_arena = vec![T::zero(); fft_rows * fft_cols];
+        let mut ker_arena = try_vec(T::zero(), tile_len)?;
         ker_arena
             .chunks_exact_mut(fft_cols)
             .zip(kernel.chunks_exact(ker_cols).rev())
@@ -185,15 +188,16 @@ where
                 }
             });
 
-        let r2c = T::make_r2c_executor(fft_cols, fft_rows, 1).unwrap();
-        let c2r = T::make_c2r_executor(fft_cols, fft_rows, 1).unwrap();
+        let r2c = T::make_r2c_executor(fft_cols, fft_rows, 1)?;
+        let c2r = T::make_c2r_executor(fft_cols, fft_rows, 1)?;
 
         let half_r = ker_rows / 2; // row offset into full conv output
         let half_c = ker_cols / 2; // col offset into full conv output
 
         let total_scratch = r2c.scratch_length().max(c2r.scratch_length());
 
-        r2c.execute(&ker_arena, &mut ker_spec).unwrap();
+        r2c.execute(&ker_arena, &mut ker_spec)
+            .map_err(|x| BlurError::FftError(x.to_string()))?;
 
         // Only the centerd `sig_rows x sig_cols` part of the full linear convolution is kept:
         // destination pixel (y, x) is full-output pixel (y + half_r, x + half_c).
@@ -204,15 +208,23 @@ where
         let dst_stride = dst.row_stride() as usize;
         let unsafe_dst = UnsafeSlice::new(dst.data.borrow_mut());
 
+        let error = WorkerError::default();
         parallel_range_with_context(
             self.pool,
             total_frames,
-            || TileContext {
-                tile: vec![T::zero(); tile_len],
-                complex_tile: vec![Complex::new(T::zero(), T::zero()); complex_tile_len],
-                scratch: vec![Complex::new(T::zero(), T::zero()); total_scratch],
+            || {
+                let zero = Complex::new(T::zero(), T::zero());
+                Some(TileContext {
+                    tile: error.capture(try_vec(T::zero(), tile_len))?,
+                    complex_tile: error.capture(try_vec(zero, complex_tile_len))?,
+                    scratch: error.capture(try_vec(zero, total_scratch))?,
+                })
             },
             |frame_idx, ctx| {
+                // Without its buffers a worker has nothing to do, the error is kept.
+                let Some(ctx) = ctx else {
+                    return;
+                };
                 let fr = frame_idx / num_col_frames;
                 let fc = frame_idx % num_col_frames;
 
@@ -263,5 +275,6 @@ where
                 }
             },
         );
+        error.finish()
     }
 }

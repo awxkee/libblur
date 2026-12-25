@@ -26,6 +26,7 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
+use crate::util::{try_to_vec, try_vec};
 use crate::{
     AnisotropicRadius, BlurImageMut, FastBlurChannels, ThreadingPolicy, stack_blur, stack_blur_f32,
     stack_blur_u16,
@@ -55,7 +56,7 @@ pub fn stack_blur_image(
 ) -> Option<DynamicImage> {
     match image {
         DynamicImage::ImageLuma8(gray) => {
-            let mut new_image = gray.as_raw().to_vec();
+            let mut new_image = try_to_vec(gray.as_raw()).ok()?;
             let mut blur_image = BlurImageMut::borrow(
                 &mut new_image,
                 gray.width(),
@@ -67,10 +68,16 @@ pub fn stack_blur_image(
             Some(DynamicImage::ImageLuma8(new_gray_image))
         }
         DynamicImage::ImageLumaA8(luma_alpha_image) => {
-            let mut intensity_plane =
-                vec![0u8; luma_alpha_image.width() as usize * luma_alpha_image.height() as usize];
-            let mut alpha_plane =
-                vec![0u8; luma_alpha_image.width() as usize * luma_alpha_image.height() as usize];
+            let mut intensity_plane = try_vec(
+                0u8,
+                luma_alpha_image.width() as usize * luma_alpha_image.height() as usize,
+            )
+            .ok()?;
+            let mut alpha_plane = try_vec(
+                0u8,
+                luma_alpha_image.width() as usize * luma_alpha_image.height() as usize,
+            )
+            .ok()?;
             let raw_buffer = luma_alpha_image.as_raw();
 
             for ((intensity, alpha), raw_buffer) in intensity_plane
@@ -100,11 +107,11 @@ pub fn stack_blur_image(
 
             stack_blur(&mut alpha_image, radius, threading_policy).ok()?;
 
-            let mut new_raw_buffer =
-                vec![
-                    0u8;
-                    luma_alpha_image.width() as usize * luma_alpha_image.height() as usize * 2
-                ];
+            let mut new_raw_buffer = try_vec(
+                0u8,
+                luma_alpha_image.width() as usize * luma_alpha_image.height() as usize * 2,
+            )
+            .ok()?;
 
             for ((&intensity, &alpha), raw_buffer) in intensity_plane
                 .iter()
@@ -123,7 +130,7 @@ pub fn stack_blur_image(
             Some(DynamicImage::ImageLumaA8(new_gray_image))
         }
         DynamicImage::ImageRgb8(rgb_image) => {
-            let mut new_image = rgb_image.as_raw().to_vec();
+            let mut new_image = try_to_vec(rgb_image.as_raw()).ok()?;
             let mut blur_image = BlurImageMut::borrow(
                 &mut new_image,
                 rgb_image.width(),
@@ -136,7 +143,7 @@ pub fn stack_blur_image(
             Some(DynamicImage::ImageRgb8(new_rgb_image))
         }
         DynamicImage::ImageRgba8(rgba_image) => {
-            let mut new_image = rgba_image.as_raw().to_vec();
+            let mut new_image = try_to_vec(rgba_image.as_raw()).ok()?;
             let mut blur_image = BlurImageMut::borrow(
                 &mut new_image,
                 rgba_image.width(),
@@ -149,7 +156,7 @@ pub fn stack_blur_image(
             Some(DynamicImage::ImageRgba8(new_rgba_image))
         }
         DynamicImage::ImageLuma16(luma_16) => {
-            let mut new_image = luma_16.as_raw().to_vec();
+            let mut new_image = try_to_vec(luma_16.as_raw()).ok()?;
 
             let mut blur_image = BlurImageMut::borrow(
                 &mut new_image,
@@ -168,10 +175,16 @@ pub fn stack_blur_image(
             Some(DynamicImage::ImageLuma16(new_rgb_image))
         }
         DynamicImage::ImageLumaA16(gray_alpha_16) => {
-            let mut intensity_plane =
-                vec![0u16; gray_alpha_16.width() as usize * gray_alpha_16.height() as usize];
-            let mut alpha_plane =
-                vec![0u16; gray_alpha_16.width() as usize * gray_alpha_16.height() as usize];
+            let mut intensity_plane = try_vec(
+                0u16,
+                gray_alpha_16.width() as usize * gray_alpha_16.height() as usize,
+            )
+            .ok()?;
+            let mut alpha_plane = try_vec(
+                0u16,
+                gray_alpha_16.width() as usize * gray_alpha_16.height() as usize,
+            )
+            .ok()?;
             let raw_buffer = gray_alpha_16.as_raw();
 
             for ((intensity, alpha), raw_buffer) in intensity_plane
@@ -201,8 +214,11 @@ pub fn stack_blur_image(
 
             stack_blur_u16(&mut blur_image1, radius, threading_policy).ok()?;
 
-            let mut new_raw_buffer =
-                vec![0u16; gray_alpha_16.width() as usize * gray_alpha_16.height() as usize * 2];
+            let mut new_raw_buffer = try_vec(
+                0u16,
+                gray_alpha_16.width() as usize * gray_alpha_16.height() as usize * 2,
+            )
+            .ok()?;
 
             for ((&intensity, &alpha), raw_buffer) in intensity_plane
                 .iter()
@@ -221,7 +237,7 @@ pub fn stack_blur_image(
             Some(DynamicImage::ImageLumaA16(new_gray_image))
         }
         DynamicImage::ImageRgb16(rgb_16_image) => {
-            let mut new_image = rgb_16_image.to_vec();
+            let mut new_image = try_to_vec(rgb_16_image.as_raw()).ok()?;
 
             let mut blur_image = BlurImageMut::borrow(
                 &mut new_image,
@@ -240,7 +256,7 @@ pub fn stack_blur_image(
             Some(DynamicImage::ImageRgb16(new_rgb_image))
         }
         DynamicImage::ImageRgba16(rgba_16_image) => {
-            let mut new_image = rgba_16_image.to_vec();
+            let mut new_image = try_to_vec(rgba_16_image.as_raw()).ok()?;
 
             let mut blur_image = BlurImageMut::borrow(
                 &mut new_image,
@@ -259,7 +275,7 @@ pub fn stack_blur_image(
             Some(DynamicImage::ImageRgba16(new_rgba_image))
         }
         DynamicImage::ImageRgb32F(rgb_image_f32) => {
-            let mut new_image = rgb_image_f32.to_vec();
+            let mut new_image = try_to_vec(rgb_image_f32.as_raw()).ok()?;
 
             let mut blur_image = BlurImageMut::borrow(
                 &mut new_image,
@@ -278,7 +294,7 @@ pub fn stack_blur_image(
             Some(DynamicImage::ImageRgb32F(new_rgb_image))
         }
         DynamicImage::ImageRgba32F(rgba_image_f32) => {
-            let mut new_image = rgba_image_f32.to_vec();
+            let mut new_image = try_to_vec(rgba_image_f32.as_raw()).ok()?;
 
             let mut blur_image = BlurImageMut::borrow(
                 &mut new_image,

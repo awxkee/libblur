@@ -28,6 +28,8 @@
  */
 #![allow(clippy::manual_clamp)]
 
+use crate::safe_math::SafeMul;
+use crate::util::{try_to_vec, try_vec};
 use crate::{
     AnisotropicRadius, BlurError, BlurImage, BlurImageMut, ConvolutionMode, EdgeMode, EdgeMode2D,
     FastBlurChannels, GaussianBlurParams, KernelShape, Scalar, ThreadingPolicy, TransferFunction,
@@ -86,11 +88,21 @@ impl Blend<u8> for u8 {
 }
 
 trait BlurEdges<T> {
-    fn blur_edges(image: &mut [T], width: usize, height: usize, radius: u32);
+    fn blur_edges(
+        image: &mut [T],
+        width: usize,
+        height: usize,
+        radius: u32,
+    ) -> Result<(), BlurError>;
 }
 
 impl BlurEdges<u8> for u8 {
-    fn blur_edges(image: &mut [u8], width: usize, height: usize, radius: u32) {
+    fn blur_edges(
+        image: &mut [u8],
+        width: usize,
+        height: usize,
+        radius: u32,
+    ) -> Result<(), BlurError> {
         let mut blur_img =
             BlurImageMut::borrow(image, width as u32, height as u32, FastBlurChannels::Plane);
         stack_blur(
@@ -98,7 +110,6 @@ impl BlurEdges<u8> for u8 {
             AnisotropicRadius::new(radius),
             ThreadingPolicy::Adaptive,
         )
-        .unwrap();
     }
 }
 
@@ -110,7 +121,7 @@ trait Blur<T> {
         height: usize,
         radius: u32,
         channels: FastBlurChannels,
-    );
+    ) -> Result<(), BlurError>;
 }
 
 impl Blur<u8> for u8 {
@@ -121,7 +132,7 @@ impl Blur<u8> for u8 {
         height: usize,
         radius: u32,
         channels: FastBlurChannels,
-    ) {
+    ) -> Result<(), BlurError> {
         let mut rad = (radius / 2).saturating_sub(1).max(1);
         if rad.is_multiple_of(2) {
             rad += 1;
@@ -136,12 +147,16 @@ impl Blur<u8> for u8 {
             ThreadingPolicy::Adaptive,
             ConvolutionMode::FixedPoint,
         )
-        .unwrap();
     }
 }
 
 trait Grayscale<T> {
-    fn grayscale(source: &[T], width: usize, height: usize, channels: FastBlurChannels) -> Vec<T>;
+    fn grayscale(
+        source: &[T],
+        width: usize,
+        height: usize,
+        channels: FastBlurChannels,
+    ) -> Result<Vec<T>, BlurError>;
 }
 
 trait Level<T> {
@@ -223,7 +238,7 @@ trait Linearize<T> {
         height: usize,
         channels: FastBlurChannels,
         transfer_function: TransferFunction,
-    ) -> Vec<T>;
+    ) -> Result<Vec<T>, BlurError>;
 }
 
 trait Edges<T> {
@@ -234,7 +249,7 @@ trait Edges<T> {
         radius: usize,
         edge_modes: EdgeMode2D,
         border_constant: Scalar,
-    ) -> Vec<T>;
+    ) -> Result<Vec<T>, BlurError>;
 }
 
 impl Edges<u8> for u8 {
@@ -245,16 +260,16 @@ impl Edges<u8> for u8 {
         radius: usize,
         edge_modes: EdgeMode2D,
         border_constant: Scalar,
-    ) -> Vec<u8> {
-        let mut dst = vec![0u8; width * height];
+    ) -> Result<Vec<u8>, BlurError> {
+        let mut dst = try_vec(0u8, width.safe_mul(height)?)?;
 
         let mut radius = radius;
         if radius.is_multiple_of(2) {
             radius += 1;
         }
 
-        let full_size = radius * radius;
-        let mut edge_filter = vec![-1f32; full_size];
+        let full_size = radius.safe_mul(radius)?;
+        let mut edge_filter = try_vec(-1f32, full_size)?;
         edge_filter[radius * (radius / 2) + radius / 2] = radius as f32 * radius as f32 - 1f32;
         if radius > 15 {
             let src_image =
@@ -273,8 +288,7 @@ impl Edges<u8> for u8 {
                 edge_modes,
                 border_constant,
                 ThreadingPolicy::Adaptive,
-            )
-            .unwrap();
+            )?;
         } else {
             let src_image =
                 BlurImage::borrow(source, width as u32, height as u32, FastBlurChannels::Plane);
@@ -292,10 +306,9 @@ impl Edges<u8> for u8 {
                 edge_modes,
                 border_constant,
                 ThreadingPolicy::Adaptive,
-            )
-            .unwrap();
+            )?;
         }
-        dst
+        Ok(dst)
     }
 }
 
@@ -306,13 +319,13 @@ impl Linearize<u8> for u8 {
         height: usize,
         channels: FastBlurChannels,
         transfer_function: TransferFunction,
-    ) -> Vec<u8> {
-        let mut lut_table = vec![0u8; 256];
+    ) -> Result<Vec<u8>, BlurError> {
+        let mut lut_table = [0u8; 256];
         for (i, item) in lut_table.iter_mut().enumerate().take(256) {
             *item = (transfer_function.linearize(i as f32 * (1. / 255.0)) * 255.).min(255.) as u8;
         }
 
-        let mut dst = vec![0u8; width * height * channels.channels()];
+        let mut dst = try_vec(0u8, width.safe_mul(height)?.safe_mul(channels.channels())?)?;
 
         match channels {
             FastBlurChannels::Plane => dst.iter_mut().zip(source).for_each(|(dst, src)| {
@@ -340,7 +353,7 @@ impl Linearize<u8> for u8 {
                     dst[3] = src[3];
                 }),
         }
-        dst
+        Ok(dst)
     }
 }
 
@@ -350,7 +363,7 @@ impl Grayscale<u8> for u8 {
         width: usize,
         height: usize,
         channels: FastBlurChannels,
-    ) -> Vec<u8> {
+    ) -> Result<Vec<u8>, BlurError> {
         let kr = 0.2126f32;
         let kb = 0.0722f32;
         let kg = 1. - kr - kb;
@@ -361,9 +374,9 @@ impl Grayscale<u8> for u8 {
         let v_kg = (kg * SCALE).round() as i32;
 
         match channels {
-            FastBlurChannels::Plane => source.to_vec(),
+            FastBlurChannels::Plane => try_to_vec(source),
             FastBlurChannels::Channels3 | FastBlurChannels::Channels4 => {
-                let mut dest = vec![0u8; width * height];
+                let mut dest = try_vec(0u8, width.safe_mul(height)?)?;
 
                 for (src, dst) in source
                     .chunks_exact(channels.channels())
@@ -376,7 +389,7 @@ impl Grayscale<u8> for u8 {
                             .min(255) as u8;
                 }
 
-                dest
+                Ok(dest)
             }
         }
     }
@@ -404,13 +417,13 @@ fn adaptive_blur_impl<
     transfer_function: TransferFunction,
     edge_modes: EdgeMode2D,
     border_constant: Scalar,
-) {
+) -> Result<(), BlurError> {
     let image = src_image.data.as_ref();
     let width = src_image.width as usize;
     let height = src_image.height as usize;
     let channels = src_image.channels;
-    let linear_source = T::linearize(image, width, height, channels, transfer_function);
-    let grayscale = T::grayscale(&linear_source, width, height, channels);
+    let linear_source = T::linearize(image, width, height, channels, transfer_function)?;
+    let grayscale = T::grayscale(&linear_source, width, height, channels)?;
     let mut edges = T::edges(
         &grayscale,
         width,
@@ -418,9 +431,9 @@ fn adaptive_blur_impl<
         radius as usize,
         edge_modes,
         border_constant,
-    );
+    )?;
     T::auto_level(&mut edges, width, height);
-    T::blur_edges(&mut edges, width, height, radius);
+    T::blur_edges(&mut edges, width, height, radius)?;
     T::auto_level(&mut edges, width, height);
 
     T::blur(
@@ -430,7 +443,7 @@ fn adaptive_blur_impl<
         height,
         radius,
         channels,
-    );
+    )?;
 
     T::blend(
         &linear_source,
@@ -448,6 +461,7 @@ fn adaptive_blur_impl<
         channels,
         transfer_function,
     );
+    Ok(())
 }
 
 /// Performs an adaptive blur on the image
@@ -475,6 +489,5 @@ pub fn adaptive_blur(
         transfer_function,
         edge_modes,
         border_constant,
-    );
-    Ok(())
+    )
 }

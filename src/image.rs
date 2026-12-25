@@ -26,6 +26,8 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
+use crate::safe_math::SafeMul;
+use crate::util::{try_to_vec, try_vec};
 use crate::{BlurError, FastBlurChannels, ImageSize, MismatchedSize};
 use std::fmt::Debug;
 
@@ -87,13 +89,33 @@ impl<T: Copy + Debug> BufferStore<'_, T> {
         }
     }
 
-    #[allow(clippy::should_implement_trait)]
-    pub(crate) fn resize(&mut self, new_size: usize, value: T) {
+    /// Leaves the store as it is if the allocation fails.
+    pub(crate) fn try_resize(&mut self, new_size: usize, value: T) -> Result<(), BlurError> {
+        if let Self::Owned(vec) = self {
+            vec.try_reserve_exact(new_size.saturating_sub(vec.len()))
+                .map_err(|_| BlurError::OutOfMemory(new_size))?;
+            vec.resize(new_size, value);
+        }
+        Ok(())
+    }
+
+    /// The samples as a vector, without a copy if the store owns one.
+    #[cfg(feature = "image")]
+    pub(crate) fn try_into_vec(self) -> Result<Vec<T>, BlurError> {
         match self {
-            Self::Borrowed(_) => {}
-            Self::Owned(vec) => vec.resize(new_size, value),
+            Self::Borrowed(p_ref) => try_to_vec(p_ref),
+            Self::Owned(vec) => Ok(vec),
         }
     }
+}
+
+/// Row stride and total length of a tightly packed image, in elements.
+fn packed_layout(width: u32, height: u32, cn: usize) -> Result<(u32, usize), BlurError> {
+    let stride = u32::try_from(cn)
+        .map_err(|_| BlurError::ExceedingPointerSize)?
+        .safe_mul(width)?;
+    let len = (stride as usize).safe_mul(height as usize)?;
+    Ok((stride, len))
 }
 
 /// Immutable image store
@@ -131,6 +153,27 @@ impl<T: Clone + Copy + Default + Debug> Default for BlurImageMut<'_, T> {
 
 impl<'a, T: Clone + Copy + Default + Debug> BlurImage<'a, T> {
     /// Allocates default image layout for given [FastBlurChannels]
+    ///
+    /// Returns [BlurError] if the image is too large to be allocated, where
+    /// [Self::alloc] aborts or panics.
+    pub fn try_alloc(
+        width: u32,
+        height: u32,
+        channels: FastBlurChannels,
+    ) -> Result<Self, BlurError> {
+        let (stride, len) = packed_layout(width, height, channels.channels())?;
+        Ok(Self {
+            data: std::borrow::Cow::Owned(try_vec(T::default(), len)?),
+            width,
+            height,
+            stride,
+            channels,
+        })
+    }
+
+    /// Allocates default image layout for given [FastBlurChannels]
+    ///
+    /// Aborts or panics if the image is too large, see [Self::try_alloc].
     pub fn alloc(width: u32, height: u32, channels: FastBlurChannels) -> Self {
         Self {
             data: std::borrow::Cow::Owned(vec![
@@ -289,6 +332,22 @@ impl<'a, T: Clone + Copy + Default + Debug> BlurImage<'a, T> {
     }
 
     /// Deep clone as mutable image
+    ///
+    /// Returns [BlurError] if the copy cannot be allocated, where
+    /// [Self::clone_as_mut] aborts.
+    pub fn try_clone_as_mut<'f>(&self) -> Result<BlurImageMut<'f, T>, BlurError> {
+        Ok(BlurImageMut {
+            data: BufferStore::Owned(try_to_vec(&self.data)?),
+            width: self.width,
+            height: self.height,
+            stride: self.stride,
+            channels: self.channels,
+        })
+    }
+
+    /// Deep clone as mutable image
+    ///
+    /// Aborts if the copy cannot be allocated, see [Self::try_clone_as_mut].
     pub fn clone_as_mut<'f>(&self) -> BlurImageMut<'f, T> {
         BlurImageMut {
             data: BufferStore::Owned(self.data.to_vec()),
@@ -302,6 +361,27 @@ impl<'a, T: Clone + Copy + Default + Debug> BlurImage<'a, T> {
 
 impl<'a, T: Clone + Copy + Default + Debug> BlurImageMut<'a, T> {
     /// Allocates default image layout for given [FastBlurChannels]
+    ///
+    /// Returns [BlurError] if the image is too large to be allocated, where
+    /// [Self::alloc] aborts or panics.
+    pub fn try_alloc(
+        width: u32,
+        height: u32,
+        channels: FastBlurChannels,
+    ) -> Result<Self, BlurError> {
+        let (stride, len) = packed_layout(width, height, channels.channels())?;
+        Ok(Self {
+            data: BufferStore::Owned(try_vec(T::default(), len)?),
+            width,
+            height,
+            stride,
+            channels,
+        })
+    }
+
+    /// Allocates default image layout for given [FastBlurChannels]
+    ///
+    /// Aborts or panics if the image is too large, see [Self::try_alloc].
     pub fn alloc(width: u32, height: u32, channels: FastBlurChannels) -> Self {
         Self {
             data: BufferStore::Owned(vec![
@@ -390,8 +470,7 @@ impl<'a, T: Clone + Copy + Default + Debug> BlurImageMut<'a, T> {
         if let Some(other) = other
             && matches!(self.data, BufferStore::Owned(_))
         {
-            self.resize(other.width, other.height, other.channels);
-            return Ok(());
+            return self.try_resize(other.width, other.height, other.channels);
         }
         if self.width == 0 || self.height == 0 {
             return Err(BlurError::ZeroBaseSize);
@@ -433,8 +512,7 @@ impl<'a, T: Clone + Copy + Default + Debug> BlurImageMut<'a, T> {
         if let Some(other) = other
             && matches!(self.data, BufferStore::Owned(_))
         {
-            self.resize_arbitrary(other.width, other.height, cn);
-            return Ok(());
+            return self.try_resize_arbitrary(other.width, other.height, cn);
         }
         if self.width == 0 || self.height == 0 {
             return Err(BlurError::ZeroBaseSize);
@@ -501,22 +579,56 @@ impl<'a, T: Clone + Copy + Default + Debug> BlurImageMut<'a, T> {
         }
     }
 
+    /// Resizes the image, its samples are not kept in place.
+    ///
+    /// Panics if the image is too large, see [Self::try_resize].
     #[inline]
     #[allow(clippy::should_implement_trait)]
     pub fn resize(&mut self, width: u32, height: u32, channels: FastBlurChannels) {
+        self.try_resize(width, height, channels)
+            .expect("Failed to resize the image");
+    }
+
+    /// Resizes the image, its samples are not kept in place.
+    ///
+    /// Returns [BlurError] if the image is too large to be allocated, and
+    /// leaves the image as it was.
+    #[inline]
+    pub fn try_resize(
+        &mut self,
+        width: u32,
+        height: u32,
+        channels: FastBlurChannels,
+    ) -> Result<(), BlurError> {
+        let (stride, len) = packed_layout(width, height, channels.channels())?;
+        self.data.try_resize(len, T::default())?;
         self.height = height;
         self.width = width;
         self.channels = channels;
-        self.stride = self.width * self.channels.channels() as u32;
-        self.data.resize(
-            self.row_stride() as usize * self.height as usize,
-            T::default(),
-        );
+        self.stride = stride;
+        Ok(())
     }
 
+    /// As [Self::resize] for any count of channels.
+    ///
+    /// Panics if the image is too large, see [Self::try_resize_arbitrary].
     #[inline]
     #[allow(clippy::should_implement_trait)]
     pub fn resize_arbitrary(&mut self, width: u32, height: u32, cn: usize) {
+        self.try_resize_arbitrary(width, height, cn)
+            .expect("Failed to resize the image");
+    }
+
+    /// As [Self::try_resize] for any count of channels.
+    #[inline]
+    pub fn try_resize_arbitrary(
+        &mut self,
+        width: u32,
+        height: u32,
+        cn: usize,
+    ) -> Result<(), BlurError> {
+        let (stride, len) = packed_layout(width, height, cn)?;
+        self.data.try_resize(len, T::default())?;
         self.height = height;
         self.width = width;
         self.channels = if cn == 4 {
@@ -526,10 +638,7 @@ impl<'a, T: Clone + Copy + Default + Debug> BlurImageMut<'a, T> {
         } else {
             FastBlurChannels::Plane
         };
-        self.stride = self.width * cn as u32;
-        self.data.resize(
-            self.row_stride() as usize * self.height as usize,
-            T::default(),
-        );
+        self.stride = stride;
+        Ok(())
     }
 }

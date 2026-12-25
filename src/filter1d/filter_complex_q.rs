@@ -37,6 +37,7 @@ use crate::filter1d::filter_scan::is_symmetric_1d;
 use crate::filter1d::to_approx_storage_complex::{ApproxComplexLevel, ToApproxStorageComplex};
 use crate::primitives::PrimitiveCast;
 use crate::safe_math::{SafeAdd, SafeMul};
+use crate::util::{WorkerError, try_vec};
 use crate::{BlurError, BlurImage, BlurImageMut, EdgeMode2D, Scalar, ThreadingPolicy};
 use novtb::{ParallelZonedIterator, TbSliceMut};
 use num_complex::Complex;
@@ -177,23 +178,27 @@ where
     let pool = novtb::ThreadPool::new(thread_count as usize);
 
     let src_stride = spread_row_stride::<Complex<I>>(image_size.width * N);
-    let mut transient_image =
-        vec![Complex::<I>::default(); src_stride.safe_mul(image_size.height)?];
+    let mut transient_image = try_vec(
+        Complex::<I>::default(),
+        src_stride.safe_mul(image_size.height)?,
+    )?;
 
     let row_handler = T::row_dispatch(is_row_kernel_symmetrical);
+    let error = WorkerError::default();
     transient_image
         .tb_par_chunks_exact_mut(src_stride)
         .for_each_enumerated(&pool, |y, dst_row| {
             let dst_row = &mut dst_row[..image_size.width * N];
             let pad_w = row_kernel.len() / 2;
-            let (row, arena_width) = make_arena_row::<T, N>(
+            let Some((row, arena_width)) = error.capture(make_arena_row::<T, N>(
                 image,
                 y,
                 KernelShape::new(row_kernel.len(), 0),
                 edge_modes.horizontal,
                 border_constant,
-            )
-            .unwrap();
+            )) else {
+                return;
+            };
 
             row_handler(
                 Arena::new(arena_width, 1, pad_w, 0, N),
@@ -203,6 +208,7 @@ where
                 &row_kernel,
             );
         });
+    error.finish()?;
 
     let column_kernel_shape = KernelShape::new(0, column_kernel.len());
 
@@ -368,10 +374,13 @@ where
     // Filters `rows_count` output rows starting at image row `source_y`.
     let filter_tile =
         |source_y: usize, rows_count: usize, dst_rows: &mut [T]| -> Result<(), BlurError> {
-            let mut buffer = vec![Complex::<I>::default(); slot_stride * column_kernel_len];
+            let mut buffer = try_vec(
+                Complex::<I>::default(),
+                slot_stride.safe_mul(column_kernel_len)?,
+            )?;
 
             let pad_w = row_kernel.len() / 2;
-            let mut row_buffer = vec![T::default(); image_size.width * N + pad_w * 2 * N];
+            let mut row_buffer = try_vec(T::default(), image_size.width * N + pad_w * 2 * N)?;
 
             let mut rows = EdgeRowWriter::<Complex<I>, N>::new(
                 edge_modes.vertical,
@@ -448,14 +457,16 @@ where
         };
 
     if thread_count > 1 {
+        let error = WorkerError::default();
         destination
             .projected_channels(N)
             .tb_par_chunks_mut(dest_stride * tile_size as usize)
             .for_each_enumerated(&pool, |cy, dst_rows| {
                 // the last row of the image is not padded to the full stride
                 let rows_count = dst_rows.len().div_ceil(dest_stride);
-                filter_tile(cy * tile_size as usize, rows_count, dst_rows).unwrap();
+                error.capture(filter_tile(cy * tile_size as usize, rows_count, dst_rows));
             });
+        error.finish()?;
     } else {
         filter_tile(0, image_size.height, destination.projected_channels(N))?;
     }

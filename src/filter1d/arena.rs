@@ -31,8 +31,8 @@ use crate::filter1d::arena_roi::copy_roi;
 use crate::filter1d::filter_element::KernelShape;
 use crate::img_size::ImageSize;
 use crate::primitives::PrimitiveCast;
-use crate::safe_math::SafeMul;
-use crate::util::check_slice_size;
+use crate::safe_math::{SafeAdd, SafeMul};
+use crate::util::{check_slice_size, try_vec};
 use crate::{BlurError, BlurImage, EdgeMode, EdgeMode2D, Scalar};
 use num_traits::AsPrimitive;
 use std::fmt::Debug;
@@ -188,13 +188,19 @@ where
 {
     check_slice_size(image, image_stride, image_size.width, image_size.height, CN)?;
 
-    let new_height = image_size.height + pads.pad_top + pads.pad_bottom;
-    let new_width = image_size.width + pads.pad_left + pads.pad_right;
+    let new_height = image_size
+        .height
+        .safe_add(pads.pad_top)?
+        .safe_add(pads.pad_bottom)?;
+    let new_width = image_size
+        .width
+        .safe_add(pads.pad_left)?
+        .safe_add(pads.pad_right)?;
 
     let height = image_size.height;
     let width = image_size.width;
 
-    let mut padded_image = vec![T::default(); new_height * new_width * CN];
+    let mut padded_image = try_vec(T::default(), new_height.safe_mul(new_width)?.safe_mul(CN)?)?;
 
     let old_stride = image_stride;
     let new_stride = new_width * CN;
@@ -374,7 +380,7 @@ where
     let image_size = image.size();
 
     let arena_width = image_size.width * CN + pad_w * 2 * CN;
-    let mut row = vec![T::default(); arena_width];
+    let mut row = try_vec(T::default(), arena_width)?;
     write_arena_row::<T, CN>(&mut row, image, source_y, kernel_size, border_mode, scalar)?;
     Ok((row, image_size.width + pad_w * 2))
 }
@@ -639,8 +645,8 @@ where
     check_slice_size(image, stride, image_size.width, image_size.height, CN)?;
     let pad_h = kernel_size.height / 2;
 
-    let mut top_pad = vec![T::default(); pad_h.safe_mul(stride)?];
-    let mut bottom_pad = vec![T::default(); pad_h.safe_mul(stride)?];
+    let mut top_pad = try_vec(T::default(), pad_h.safe_mul(stride)?)?;
+    let mut bottom_pad = try_vec(T::default(), pad_h.safe_mul(stride)?)?;
 
     let top_pad_stride = stride;
 

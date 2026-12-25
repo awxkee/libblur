@@ -26,6 +26,7 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
+use crate::BlurError;
 use crate::filter1d::KernelShape;
 use crate::filter2d::scan_point_2d::ScanPoint2d;
 #[cfg(feature = "fft")]
@@ -35,12 +36,18 @@ use num_traits::AsPrimitive;
 pub(crate) fn scan_se_2d<F>(
     structuring_element: &[F],
     structuring_element_size: KernelShape,
-) -> Vec<ScanPoint2d<F>>
+) -> Result<Vec<ScanPoint2d<F>>, BlurError>
 where
     F: Copy + PartialEq + 'static,
     i32: AsPrimitive<F>,
 {
-    let mut left_front = vec![];
+    let zero_f: F = 0i32.as_();
+    let is_set = |x: &F| x.ne(&zero_f);
+    let points = structuring_element.iter().filter(|x| is_set(x)).count();
+    let mut left_front = Vec::new();
+    left_front
+        .try_reserve_exact(points)
+        .map_err(|_| BlurError::OutOfMemory(points))?;
 
     let kernel_width = structuring_element_size.width;
     let kernel_height = structuring_element_size.height;
@@ -53,8 +60,7 @@ where
         .enumerate()
         .for_each(|(y, row)| {
             for (x, &element) in row.iter().enumerate() {
-                let zero_f = 0i32.as_();
-                if element.ne(&zero_f) {
+                if is_set(&element) {
                     left_front.push(ScanPoint2d::new(
                         x as i64 - horizontal_anchor,
                         y as i64 - half_kernel_height,
@@ -64,19 +70,25 @@ where
             }
         });
 
-    left_front
+    Ok(left_front)
 }
 
 #[cfg(feature = "fft")]
 pub(crate) fn scan_se_2d_complex<F>(
     structuring_element: &[Complex<F>],
     structuring_element_size: KernelShape,
-) -> Vec<ScanPoint2d<Complex<F>>>
+) -> Result<Vec<ScanPoint2d<Complex<F>>>, BlurError>
 where
     F: Copy + PartialEq + 'static,
     f64: AsPrimitive<F>,
 {
-    let mut left_front = vec![];
+    let zero_f: F = 0f64.as_();
+    let is_set = |x: &Complex<F>| x.re.ne(&zero_f) || x.im.ne(&zero_f);
+    let points = structuring_element.iter().filter(|x| is_set(x)).count();
+    let mut left_front = Vec::new();
+    left_front
+        .try_reserve_exact(points)
+        .map_err(|_| BlurError::OutOfMemory(points))?;
 
     let kernel_width = structuring_element_size.width;
     let kernel_height = structuring_element_size.height;
@@ -89,8 +101,7 @@ where
         .enumerate()
         .for_each(|(y, row)| {
             for (x, &element) in row.iter().enumerate() {
-                let zero_f = 0f64.as_();
-                if element.re.ne(&zero_f) || element.im.ne(&zero_f) {
+                if is_set(&element) {
                     left_front.push(ScanPoint2d::new(
                         x as i64 - horizontal_anchor,
                         y as i64 - half_kernel_height,
@@ -100,5 +111,5 @@ where
             }
         });
 
-    left_front
+    Ok(left_front)
 }

@@ -49,6 +49,8 @@ pub enum BlurError {
     NegativeOrZeroSigma,
     InvalidArguments,
     FftError(String),
+    /// A buffer could not be allocated, holds the requested amount of elements
+    OutOfMemory(usize),
 }
 
 impl Error for BlurError {}
@@ -85,7 +87,62 @@ impl std::fmt::Display for BlurError {
             }
             BlurError::InvalidArguments => f.write_str("Invalid arguments"),
             BlurError::FftError(msg) => f.write_str(msg),
+            BlurError::OutOfMemory(len) => f.write_fmt(format_args!(
+                "Failed to allocate a buffer of {len} elements"
+            )),
         }
+    }
+}
+
+/// `vec![value; len]` that reports a failed allocation instead of aborting.
+///
+/// Everything that grows with the image or with the kernel has to be allocated
+/// by this function or one of its siblings below.
+pub(crate) fn try_vec<T: Clone>(value: T, len: usize) -> Result<Vec<T>, BlurError> {
+    let mut vec = Vec::new();
+    vec.try_reserve_exact(len)
+        .map_err(|_| BlurError::OutOfMemory(len))?;
+    vec.resize(len, value);
+    Ok(vec)
+}
+
+/// `slice.to_vec()` that reports a failed allocation instead of aborting.
+pub(crate) fn try_to_vec<T: Copy>(slice: &[T]) -> Result<Vec<T>, BlurError> {
+    let mut vec = Vec::new();
+    vec.try_reserve_exact(slice.len())
+        .map_err(|_| BlurError::OutOfMemory(slice.len()))?;
+    vec.extend_from_slice(slice);
+    Ok(vec)
+}
+
+/// `iter.collect()` that reports a failed allocation instead of aborting.
+pub(crate) fn try_collect<T>(iter: impl ExactSizeIterator<Item = T>) -> Result<Vec<T>, BlurError> {
+    let mut vec = Vec::new();
+    vec.try_reserve_exact(iter.len())
+        .map_err(|_| BlurError::OutOfMemory(iter.len()))?;
+    vec.extend(iter);
+    Ok(vec)
+}
+
+/// Carries the first error out of the workers of a parallel pass, whose
+/// closures have no way to return one.
+#[derive(Default)]
+pub(crate) struct WorkerError(std::sync::OnceLock<BlurError>);
+
+impl WorkerError {
+    /// The value of `result`, or `None` once its error is kept.
+    pub(crate) fn capture<T>(&self, result: Result<T, BlurError>) -> Option<T> {
+        result
+            .map_err(|error| {
+                // only the first error is reported
+                _ = self.0.set(error);
+            })
+            .ok()
+    }
+
+    /// The first error captured, if there was any.
+    pub(crate) fn finish(self) -> Result<(), BlurError> {
+        self.0.into_inner().map_or(Ok(()), Err)
     }
 }
 
@@ -151,6 +208,15 @@ impl<T: Default + Copy, const N: usize> ScratchBuffer<T, N> {
         }
     }
 
+    /// As [ScratchBuffer::new], reporting a failed allocation.
+    pub(crate) fn try_new(size: usize) -> Result<Self, BlurError> {
+        if size <= N {
+            Ok(Self::Stack([T::default(); N], size))
+        } else {
+            Ok(Self::Heap(try_vec(T::default(), size)?))
+        }
+    }
+
     pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
         match self {
             Self::Stack(buf, len) => &mut buf[..*len],
@@ -184,15 +250,15 @@ impl<T: Copy + Debug + Default, const N: usize> CowScratch<T, N> {
     }
 
     /// Lazily initialize with a given size, no-op if already initialized
-    pub(crate) fn get_or_init(&mut self, size: usize) -> &mut [T] {
+    pub(crate) fn get_or_init(&mut self, size: usize) -> Result<&mut [T], BlurError> {
         if self.is_empty() {
             *self = if size <= N {
                 Self::Stack([T::default(); N], size)
             } else {
-                Self::Heap(vec![T::default(); size])
+                Self::Heap(try_vec(T::default(), size)?)
             };
         }
-        self.borrow_mut()
+        Ok(self.borrow_mut())
     }
 
     // pub(crate) fn borrow(&self) -> &[T] {
