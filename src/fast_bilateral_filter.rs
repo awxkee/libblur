@@ -27,7 +27,9 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 use crate::gaussian::gaussian_kernel_1d;
+use crate::safe_math::SafeMul;
 use crate::unsafe_slice::UnsafeSlice;
+use crate::util::try_vec;
 use crate::{BlurError, BlurImage, BlurImageMut, FastBlurChannels, ThreadingPolicy};
 use num_traits::AsPrimitive;
 use num_traits::real::Real;
@@ -317,15 +319,6 @@ fn bilateral_grid_axis(extent: f32, scale: f32, padding: f32) -> Result<usize, B
     Ok(size)
 }
 
-/// Allocates a zeroed bilateral grid, reporting an allocation failure instead of aborting.
-fn alloc_bilateral_grid<T: Copy + Default>(len: usize) -> Result<Vec<Vector<T>>, BlurError> {
-    let mut grid = Vec::new();
-    grid.try_reserve_exact(len)
-        .map_err(|_| BlurError::ExceedingPointerSize)?;
-    grid.resize(len, Vector::<T>::default());
-    Ok(grid)
-}
-
 #[inline]
 fn validate_bilateral_sigmas(spatial_sigma: f32, range_sigma: f32) -> Result<(), BlurError> {
     // NaN must be rejected explicitly: every comparison with NaN is false.
@@ -400,7 +393,7 @@ where
         })
         .ok_or(BlurError::ExceedingPointerSize)?;
 
-    let mut target = alloc_bilateral_grid::<T>(grid_len)?;
+    let mut target = try_vec(Vector::<T>::default(), grid_len)?;
 
     let mut data = Array3D::<T>::new(&mut target, small_width, small_height, small_depth);
 
@@ -432,7 +425,7 @@ where
         }
     }
 
-    let mut target2 = alloc_bilateral_grid::<T>(grid_len)?;
+    let mut target2 = try_vec(Vector::<T>::default(), grid_len)?;
 
     let mut buffer = Array3D::<T>::new(&mut target2, small_width, small_height, small_depth);
 
@@ -690,7 +683,7 @@ fn fast_bilateral_filter_plane_impl<
         let width = img.width;
         let height = img.height;
         validate_bilateral_sigmas(spatial_sigma, range_sigma)?;
-        let mut chan0 = vec![0f32; width as usize * height as usize];
+        let mut chan0 = try_vec(0f32, (width as usize).safe_mul(height as usize)?)?;
         for (dst, src) in chan0
             .chunks_exact_mut(width as usize)
             .zip(img.data.chunks_exact(img.row_stride() as usize))
@@ -700,7 +693,7 @@ fn fast_bilateral_filter_plane_impl<
             }
         }
         let in_image = BlurImage::borrow(&chan0, width, height, FastBlurChannels::Plane);
-        let mut working_dst = BlurImageMut::alloc(width, height, FastBlurChannels::Plane);
+        let mut working_dst = BlurImageMut::try_alloc(width, height, FastBlurChannels::Plane)?;
 
         fast_bilateral_filter_impl(
             &in_image,
@@ -748,8 +741,8 @@ pub(crate) fn fast_bilateral_filter_gray_alpha_impl<
     pool.install(|| {
         let width = img.width;
         let height = img.height;
-        let mut in_image0 = BlurImageMut::alloc(width, height, FastBlurChannels::Plane);
-        let mut in_image1 = BlurImageMut::alloc(width, height, FastBlurChannels::Plane);
+        let mut in_image0 = BlurImageMut::try_alloc(width, height, FastBlurChannels::Plane)?;
+        let mut in_image1 = BlurImageMut::try_alloc(width, height, FastBlurChannels::Plane)?;
         for ((dst0, dst1), src) in in_image0
             .data
             .borrow_mut()
@@ -767,8 +760,8 @@ pub(crate) fn fast_bilateral_filter_gray_alpha_impl<
             }
         }
 
-        let mut working_dst0 = BlurImageMut::alloc(width, height, FastBlurChannels::Plane);
-        let mut working_dst1 = BlurImageMut::alloc(width, height, FastBlurChannels::Plane);
+        let mut working_dst0 = BlurImageMut::try_alloc(width, height, FastBlurChannels::Plane)?;
+        let mut working_dst1 = BlurImageMut::try_alloc(width, height, FastBlurChannels::Plane)?;
 
         let ref0 = in_image0.to_immutable_ref();
         let ref1 = in_image1.to_immutable_ref();
@@ -835,9 +828,9 @@ fn fast_bilateral_filter_rgb_impl<
         let width = img.width;
         let height = img.height;
         validate_bilateral_sigmas(spatial_sigma, range_sigma)?;
-        let mut in_image0 = BlurImageMut::alloc(width, height, FastBlurChannels::Plane);
-        let mut in_image1 = BlurImageMut::alloc(width, height, FastBlurChannels::Plane);
-        let mut in_image2 = BlurImageMut::alloc(width, height, FastBlurChannels::Plane);
+        let mut in_image0 = BlurImageMut::try_alloc(width, height, FastBlurChannels::Plane)?;
+        let mut in_image1 = BlurImageMut::try_alloc(width, height, FastBlurChannels::Plane)?;
+        let mut in_image2 = BlurImageMut::try_alloc(width, height, FastBlurChannels::Plane)?;
         for (((dst0, dst1), dst2), src) in in_image0
             .data
             .borrow_mut()
@@ -858,9 +851,9 @@ fn fast_bilateral_filter_rgb_impl<
             }
         }
 
-        let mut working_dst0 = BlurImageMut::alloc(width, height, FastBlurChannels::Plane);
-        let mut working_dst1 = BlurImageMut::alloc(width, height, FastBlurChannels::Plane);
-        let mut working_dst2 = BlurImageMut::alloc(width, height, FastBlurChannels::Plane);
+        let mut working_dst0 = BlurImageMut::try_alloc(width, height, FastBlurChannels::Plane)?;
+        let mut working_dst1 = BlurImageMut::try_alloc(width, height, FastBlurChannels::Plane)?;
+        let mut working_dst2 = BlurImageMut::try_alloc(width, height, FastBlurChannels::Plane)?;
 
         let ref0 = in_image0.to_immutable_ref();
         let ref1 = in_image1.to_immutable_ref();
@@ -942,10 +935,10 @@ fn fast_bilateral_filter_rgba_impl<
         let width = img.width;
         let height = img.height;
         validate_bilateral_sigmas(spatial_sigma, range_sigma)?;
-        let mut in_image0 = BlurImageMut::alloc(width, height, FastBlurChannels::Plane);
-        let mut in_image1 = BlurImageMut::alloc(width, height, FastBlurChannels::Plane);
-        let mut in_image2 = BlurImageMut::alloc(width, height, FastBlurChannels::Plane);
-        let mut in_image3 = BlurImageMut::alloc(width, height, FastBlurChannels::Plane);
+        let mut in_image0 = BlurImageMut::try_alloc(width, height, FastBlurChannels::Plane)?;
+        let mut in_image1 = BlurImageMut::try_alloc(width, height, FastBlurChannels::Plane)?;
+        let mut in_image2 = BlurImageMut::try_alloc(width, height, FastBlurChannels::Plane)?;
+        let mut in_image3 = BlurImageMut::try_alloc(width, height, FastBlurChannels::Plane)?;
         for ((((dst0, dst1), dst2), dst3), src) in in_image0
             .data
             .borrow_mut()
@@ -969,10 +962,10 @@ fn fast_bilateral_filter_rgba_impl<
             }
         }
 
-        let mut working_dst0 = BlurImageMut::alloc(width, height, FastBlurChannels::Plane);
-        let mut working_dst1 = BlurImageMut::alloc(width, height, FastBlurChannels::Plane);
-        let mut working_dst2 = BlurImageMut::alloc(width, height, FastBlurChannels::Plane);
-        let mut working_dst3 = BlurImageMut::alloc(width, height, FastBlurChannels::Plane);
+        let mut working_dst0 = BlurImageMut::try_alloc(width, height, FastBlurChannels::Plane)?;
+        let mut working_dst1 = BlurImageMut::try_alloc(width, height, FastBlurChannels::Plane)?;
+        let mut working_dst2 = BlurImageMut::try_alloc(width, height, FastBlurChannels::Plane)?;
+        let mut working_dst3 = BlurImageMut::try_alloc(width, height, FastBlurChannels::Plane)?;
 
         let ref0 = in_image0.to_immutable_ref();
         let ref1 = in_image1.to_immutable_ref();

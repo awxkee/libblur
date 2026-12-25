@@ -32,7 +32,9 @@ use crate::filter1d::{ArenaPads, make_arena};
 use crate::filter2d::convolver::FftConvolve;
 use crate::filter2d::fft_utils::fft_next_good_size_real;
 use crate::filter2d::mul_spectrum::SpectrumMultiplier;
+use crate::safe_math::SafeMul;
 use crate::to_storage::ToStorage;
+use crate::util::{try_collect, try_vec};
 use crate::{
     BlurError, BlurImage, BlurImageMut, EdgeMode2D, FastBlurChannels, KernelShape, MismatchedSize,
     Scalar,
@@ -67,21 +69,21 @@ pub trait FftFactory<T> {
 }
 
 impl FftFactory<f32> for f32 {
-    fn make_c2r_executor(
-        width: usize,
-        height: usize,
-        thread_count: usize,
-    ) -> Result<Arc<dyn TwoDimensionalExecutorC2R<f32> + Send + Sync>, BlurError> {
-        Zaft::make_2d_c2r_fft_f32(width, height, thread_count)
-            .map_err(|x| BlurError::FftError(x.to_string()))
-    }
-
     fn make_r2c_executor(
         width: usize,
         height: usize,
         thread_count: usize,
     ) -> Result<Arc<dyn TwoDimensionalExecutorR2C<f32> + Send + Sync>, BlurError> {
         Zaft::make_2d_r2c_fft_f32(width, height, thread_count)
+            .map_err(|x| BlurError::FftError(x.to_string()))
+    }
+
+    fn make_c2r_executor(
+        width: usize,
+        height: usize,
+        thread_count: usize,
+    ) -> Result<Arc<dyn TwoDimensionalExecutorC2R<f32> + Send + Sync>, BlurError> {
+        Zaft::make_2d_c2r_fft_f32(width, height, thread_count)
             .map_err(|x| BlurError::FftError(x.to_string()))
     }
 
@@ -97,21 +99,21 @@ impl FftFactory<f32> for f32 {
 }
 
 impl FftFactory<f64> for f64 {
-    fn make_c2r_executor(
-        width: usize,
-        height: usize,
-        thread_count: usize,
-    ) -> Result<Arc<dyn TwoDimensionalExecutorC2R<f64> + Send + Sync>, BlurError> {
-        Zaft::make_2d_c2r_fft_f64(width, height, thread_count)
-            .map_err(|x| BlurError::FftError(x.to_string()))
-    }
-
     fn make_r2c_executor(
         width: usize,
         height: usize,
         thread_count: usize,
     ) -> Result<Arc<dyn TwoDimensionalExecutorR2C<f64> + Send + Sync>, BlurError> {
         Zaft::make_2d_r2c_fft_f64(width, height, thread_count)
+            .map_err(|x| BlurError::FftError(x.to_string()))
+    }
+
+    fn make_c2r_executor(
+        width: usize,
+        height: usize,
+        thread_count: usize,
+    ) -> Result<Arc<dyn TwoDimensionalExecutorC2R<f64> + Send + Sync>, BlurError> {
+        Zaft::make_2d_c2r_fft_f64(width, height, thread_count)
             .map_err(|x| BlurError::FftError(x.to_string()))
     }
 
@@ -203,7 +205,11 @@ where
         };
         // Tightly packed: the source rows may be padded past `width`.
         let width = src.width as usize;
-        let mut arena_source = Vec::with_capacity(width * src.height as usize);
+        let arena_len = width.safe_mul(src.height as usize)?;
+        let mut arena_source = Vec::new();
+        arena_source
+            .try_reserve_exact(arena_len)
+            .map_err(|_| BlurError::OutOfMemory(arena_len))?;
         for row in src
             .data
             .as_ref()
@@ -213,7 +219,7 @@ where
             arena_source.extend(row[..width].iter().map(|&v| -> F { v.as_() }));
         }
 
-        convolver.overlap_save_2d(
+        return convolver.overlap_save_2d(
             dst,
             &arena_source,
             src.height as usize,
@@ -222,7 +228,6 @@ where
             kernel_shape.height,
             kernel_shape.width,
         );
-        return Ok(());
     }
 
     let image_size = src.size();
@@ -249,7 +254,7 @@ where
         border_constant,
     )?;
 
-    let mut kernel_arena = vec![F::default(); best_height * best_width];
+    let mut kernel_arena = try_vec(F::default(), best_height.safe_mul(best_width)?)?;
 
     // The kernel goes in mirrored around its center, so the spectrum product gives correlation,
     // `dst(y, x) = sum k(i, j) * src(y + i - kh / 2, x + j - kw / 2)`, as `filter_2d` does.
@@ -290,13 +295,15 @@ where
     let fft_2d_r2c = F::make_r2c_executor(best_width, best_height, pool.thread_count())?;
     let fft_2d_c2r = F::make_c2r_executor(best_width, best_height, pool.thread_count())?;
 
-    let mut scratch =
-        vec![Complex::<F>::default(); fft_2d_r2c.scratch_length().max(fft_2d_c2r.scratch_length())];
+    let mut scratch = try_vec(
+        Complex::<F>::default(),
+        fft_2d_r2c.scratch_length().max(fft_2d_c2r.scratch_length()),
+    )?;
 
-    let mut arena_dst = vec![Complex::<F>::default(); complex_plane_size];
-    let mut kernel_dst = vec![Complex::<F>::default(); complex_plane_size];
+    let mut arena_dst = try_vec(Complex::<F>::default(), complex_plane_size)?;
+    let mut kernel_dst = try_vec(Complex::<F>::default(), complex_plane_size)?;
 
-    let arena_source = arena_v_src.iter().map(|&v| v.as_()).collect::<Vec<F>>();
+    let arena_source: Vec<F> = try_collect(arena_v_src.iter().map(|&v| v.as_()))?;
 
     fft_2d_r2c
         .execute_with_scratch(&arena_source, &mut arena_dst, &mut scratch)

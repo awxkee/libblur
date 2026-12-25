@@ -347,7 +347,6 @@ impl From<u8> for TransferFunction {
 }
 
 impl TransferFunction {
-    #[inline]
     pub(crate) fn linearize(&self, v: f32) -> f32 {
         match self {
             TransferFunction::Srgb => srgb_to_linear(v),
@@ -365,7 +364,6 @@ impl TransferFunction {
         }
     }
 
-    #[inline]
     pub(crate) fn gamma(&self, v: f32) -> f32 {
         match self {
             TransferFunction::Srgb => srgb_from_linear(v),

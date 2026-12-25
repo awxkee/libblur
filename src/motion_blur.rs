@@ -26,6 +26,8 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
+use crate::safe_math::SafeMul;
+use crate::util::try_vec;
 use crate::{
     BlurError, BlurImage, BlurImageMut, EdgeMode2D, KernelShape, Scalar, ThreadingPolicy, filter_2d,
 };
@@ -85,8 +87,13 @@ fn draw_line_bresenham(
     result
 }
 
+/// Panics if the kernel is too large to be allocated.
 pub fn generate_motion_kernel(size: usize, angle_deg: f32) -> Vec<f32> {
-    let mut kernel = vec![0.0; size * size];
+    try_generate_motion_kernel(size, angle_deg).expect("Failed to allocate the motion kernel")
+}
+
+fn try_generate_motion_kernel(size: usize, angle_deg: f32) -> Result<Vec<f32>, BlurError> {
+    let mut kernel = try_vec(0f32, size.safe_mul(size)?)?;
 
     // Convert the angle to radians
     let angle_rad = angle_deg * std::f32::consts::PI / 180.0;
@@ -120,7 +127,7 @@ pub fn generate_motion_kernel(size: usize, angle_deg: f32) -> Vec<f32> {
         *item /= sum;
     }
 
-    kernel
+    Ok(kernel)
 }
 
 /// Performs motion blur on the image
@@ -152,7 +159,7 @@ pub fn motion_blur(
     if kernel_size & 1 == 0 {
         return Err(BlurError::OddKernel(kernel_size));
     }
-    let kernel = generate_motion_kernel(kernel_size, angle);
+    let kernel = try_generate_motion_kernel(kernel_size, angle)?;
     filter_2d::<u8, f32>(
         image,
         destination,

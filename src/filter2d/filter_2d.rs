@@ -31,6 +31,7 @@ use crate::filter2d::filter_2d_handler::Filter2dHandler;
 use crate::filter2d::scan_point_2d::ScanPoint2d;
 use crate::filter2d::scan_se_2d::scan_se_2d;
 use crate::to_storage::ToStorage;
+use crate::util::try_collect;
 use crate::{
     BlurError, BlurImage, BlurImageMut, EdgeMode2D, FastBlurChannels, ImageSize, MismatchedSize,
     Scalar, ThreadingPolicy,
@@ -159,7 +160,7 @@ where
         }));
     }
 
-    let analyzed_se = scan_se_2d(kernel, kernel_shape);
+    let analyzed_se = scan_se_2d(kernel, kernel_shape)?;
 
     let dst_stride = dst.stride as usize;
 
@@ -199,17 +200,14 @@ where
     if T::FIXED_POINT_REPRESENTABLE && fp_executor_test.is_some() {
         let filter = Arc::new(T::get_fp_executor().unwrap());
         const S: f64 = ((1 << 15) - 1) as f64;
-        let fp_slice = kernel_slice
-            .iter()
-            .map(|&x| {
-                let w: f64 = x.weight.as_();
-                ScanPoint2d::<i16> {
-                    x: x.x,
-                    y: x.y,
-                    weight: (w * S).round().min(i16::MAX as f64).max(i16::MIN as f64) as i16,
-                }
-            })
-            .collect::<Vec<ScanPoint2d<i16>>>();
+        let fp_slice = try_collect(kernel_slice.iter().map(|&x| {
+            let w: f64 = x.weight.as_();
+            ScanPoint2d::<i16> {
+                x: x.x,
+                y: x.y,
+                weight: (w * S).round().min(i16::MAX as f64).max(i16::MIN as f64) as i16,
+            }
+        }))?;
 
         dst.data
             .borrow_mut()

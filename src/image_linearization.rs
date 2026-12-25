@@ -27,6 +27,8 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 use crate::gamma_curves::TransferFunction;
+use crate::safe_math::SafeMul;
+use crate::util::try_vec;
 use crate::{BlurError, BlurImage, BlurImageMut, BufferStore, FastBlurChannels};
 
 struct Linearization16 {
@@ -257,7 +259,10 @@ fn linearize8<Z, F: FinalImageFactory<Z, u16>>(
     factory: F,
 ) -> Result<Z, BlurError> {
     src_ref.check_layout()?;
-    let mut new_image = vec![0u16; src_ref.row_stride() as usize * src_ref.height as usize];
+    let mut new_image = try_vec(
+        0u16,
+        (src_ref.row_stride() as usize).safe_mul(src_ref.height as usize)?,
+    )?;
     let row_stride = src_ref.row_stride() as usize;
     let linearization = make_linearization(transfer_function);
     if !may_have_alpha || (src_ref.channels != FastBlurChannels::Channels4) {
@@ -318,7 +323,10 @@ fn gen_gamma8<Z, F: FinalImageFactory<Z, u8>>(
     factory: F,
 ) -> Result<Z, BlurError> {
     src_ref.check_layout()?;
-    let mut new_image = vec![0u8; src_ref.row_stride() as usize * src_ref.height as usize];
+    let mut new_image = try_vec(
+        0u8,
+        (src_ref.row_stride() as usize).safe_mul(src_ref.height as usize)?,
+    )?;
     let row_stride = src_ref.row_stride() as usize;
     let gamma = make_gamma(transfer_function);
     if !may_have_alpha || (src_ref.channels != FastBlurChannels::Channels4) {
@@ -378,7 +386,10 @@ fn linearize16<Z, F: FinalImageFactory<Z, u16>>(
     factory: F,
 ) -> Result<Z, BlurError> {
     src_ref.check_layout()?;
-    let mut new_image = vec![0u16; src_ref.row_stride() as usize * src_ref.height as usize];
+    let mut new_image = try_vec(
+        0u16,
+        (src_ref.row_stride() as usize).safe_mul(src_ref.height as usize)?,
+    )?;
     let row_stride = src_ref.row_stride() as usize;
     let linearization = make_linearization16(transfer_function);
     if !may_have_alpha || (src_ref.channels != FastBlurChannels::Channels4) {
@@ -438,7 +449,10 @@ fn gen_gamma16<Z, F: FinalImageFactory<Z, u16>>(
     factory: F,
 ) -> Result<Z, BlurError> {
     src_ref.check_layout()?;
-    let mut new_image = vec![0u16; src_ref.row_stride() as usize * src_ref.height as usize];
+    let mut new_image = try_vec(
+        0u16,
+        (src_ref.row_stride() as usize).safe_mul(src_ref.height as usize)?,
+    )?;
     let row_stride = src_ref.row_stride() as usize;
     let gamma = make_gamma16(transfer_function);
     if !may_have_alpha || (src_ref.channels != FastBlurChannels::Channels4) {
@@ -498,7 +512,10 @@ fn linearize_f32<Z, F: FinalImageFactory<Z, f32>>(
     factory: F,
 ) -> Result<Z, BlurError> {
     src_ref.check_layout()?;
-    let mut new_image = vec![0.; src_ref.row_stride() as usize * src_ref.height as usize];
+    let mut new_image = try_vec(
+        0.,
+        (src_ref.row_stride() as usize).safe_mul(src_ref.height as usize)?,
+    )?;
     let row_stride = src_ref.row_stride() as usize;
     if !may_have_alpha || (src_ref.channels != FastBlurChannels::Channels4) {
         let src_data = src_ref.projected();
@@ -557,7 +574,10 @@ fn gamma_f32<Z, F: FinalImageFactory<Z, f32>>(
     factory: F,
 ) -> Result<Z, BlurError> {
     src_ref.check_layout()?;
-    let mut new_image = vec![0.; src_ref.row_stride() as usize * src_ref.height as usize];
+    let mut new_image = try_vec(
+        0.,
+        (src_ref.row_stride() as usize).safe_mul(src_ref.height as usize)?,
+    )?;
     let row_stride = src_ref.row_stride() as usize;
     if !may_have_alpha || (src_ref.channels != FastBlurChannels::Channels4) {
         let src_data = src_ref.projected();

@@ -80,7 +80,7 @@ where
     dst.check_layout(Some(src))?;
     src.size_matches_mut(dst)?;
 
-    let analyzed_se = scan_se_2d(kernel, kernel_shape);
+    let analyzed_se = scan_se_2d(kernel, kernel_shape)?;
     if analyzed_se.is_empty() {
         let dst_stride = dst.row_stride() as usize;
         for (src, dst) in src
@@ -100,17 +100,17 @@ where
 
     let image_size = src.size();
 
-    let mut working_channel = BlurImageMut::alloc(
+    let mut working_channel = BlurImageMut::try_alloc(
         image_size.width as u32,
         image_size.height as u32,
         FastBlurChannels::Plane,
-    );
+    )?;
 
-    let mut channel = BlurImageMut::<T>::alloc(
+    let mut channel = BlurImageMut::<T>::try_alloc(
         image_size.width as u32,
         image_size.height as u32,
         FastBlurChannels::Plane,
-    );
+    )?;
 
     gather_channel::<T, 3>(src, &mut channel, 0);
     filter_2d_fft_real_impl(
@@ -191,7 +191,7 @@ where
     dst.check_layout(Some(src))?;
     src.size_matches_mut(dst)?;
 
-    let analyzed_se = scan_se_2d_complex(kernel, kernel_shape);
+    let analyzed_se = scan_se_2d_complex(kernel, kernel_shape)?;
     if analyzed_se.is_empty() {
         let dst_stride = dst.row_stride() as usize;
         for (src, dst) in src
@@ -211,17 +211,17 @@ where
 
     let image_size = src.size();
 
-    let mut working_channel = BlurImageMut::alloc(
+    let mut working_channel = BlurImageMut::try_alloc(
         image_size.width as u32,
         image_size.height as u32,
         FastBlurChannels::Plane,
-    );
+    )?;
 
-    let mut channel = BlurImageMut::<T>::alloc(
+    let mut channel = BlurImageMut::<T>::try_alloc(
         image_size.width as u32,
         image_size.height as u32,
         FastBlurChannels::Plane,
-    );
+    )?;
 
     gather_channel::<T, 3>(src, &mut channel, 0);
     filter_2d_fft_impl(

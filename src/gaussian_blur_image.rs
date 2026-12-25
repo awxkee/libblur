@@ -26,6 +26,7 @@
  * // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
+use crate::util::try_vec;
 use crate::{
     BlurImage, BlurImageMut, ConvolutionMode, EdgeMode2D, FastBlurChannels, GaussianBlurParams,
     IeeeBinaryConvolutionMode, ThreadingPolicy, gaussian_blur, gaussian_blur_f32,
@@ -61,7 +62,8 @@ pub fn gaussian_blur_image(
             let gray_image =
                 BlurImage::borrow(&gray, gray.width(), gray.height(), FastBlurChannels::Plane);
             let mut new_image =
-                BlurImageMut::alloc(gray.width(), gray.height(), FastBlurChannels::Plane);
+                BlurImageMut::try_alloc(gray.width(), gray.height(), FastBlurChannels::Plane)
+                    .ok()?;
 
             gaussian_blur(
                 &gray_image,
@@ -75,21 +77,23 @@ pub fn gaussian_blur_image(
             let new_gray_image = GrayImage::from_raw(
                 gray.width(),
                 gray.height(),
-                new_image.data.borrow().to_vec(),
+                new_image.data.try_into_vec().ok()?,
             )?;
             Some(DynamicImage::ImageLuma8(new_gray_image))
         }
         DynamicImage::ImageLumaA8(luma_alpha_image) => {
-            let mut intensity_plane = BlurImageMut::alloc(
+            let mut intensity_plane = BlurImageMut::try_alloc(
                 luma_alpha_image.width(),
                 luma_alpha_image.height(),
                 FastBlurChannels::Plane,
-            );
-            let mut alpha_plane = BlurImageMut::alloc(
+            )
+            .ok()?;
+            let mut alpha_plane = BlurImageMut::try_alloc(
                 luma_alpha_image.width(),
                 luma_alpha_image.height(),
                 FastBlurChannels::Plane,
-            );
+            )
+            .ok()?;
             let raw_buffer = luma_alpha_image.as_raw();
 
             for ((intensity, alpha), raw_buffer) in intensity_plane
@@ -106,16 +110,18 @@ pub fn gaussian_blur_image(
             let int = intensity_plane.to_immutable_ref();
             let alp = alpha_plane.to_immutable_ref();
 
-            let mut new_intensity_plane = BlurImageMut::alloc(
+            let mut new_intensity_plane = BlurImageMut::try_alloc(
                 luma_alpha_image.width(),
                 luma_alpha_image.height(),
                 FastBlurChannels::Plane,
-            );
-            let mut new_alpha_plane = BlurImageMut::alloc(
+            )
+            .ok()?;
+            let mut new_alpha_plane = BlurImageMut::try_alloc(
                 luma_alpha_image.width(),
                 luma_alpha_image.height(),
                 FastBlurChannels::Plane,
-            );
+            )
+            .ok()?;
 
             gaussian_blur(
                 &int,
@@ -137,11 +143,11 @@ pub fn gaussian_blur_image(
             )
             .ok()?;
 
-            let mut new_raw_buffer =
-                vec![
-                    0u8;
-                    luma_alpha_image.width() as usize * luma_alpha_image.height() as usize * 2
-                ];
+            let mut new_raw_buffer = try_vec(
+                0u8,
+                luma_alpha_image.width() as usize * luma_alpha_image.height() as usize * 2,
+            )
+            .ok()?;
 
             for ((intensity, alpha), raw_buffer) in new_intensity_plane
                 .data
@@ -165,7 +171,8 @@ pub fn gaussian_blur_image(
             let gray_image =
                 BlurImage::borrow(&img, img.width(), img.height(), FastBlurChannels::Channels3);
             let mut new_image =
-                BlurImageMut::alloc(img.width(), img.height(), FastBlurChannels::Channels3);
+                BlurImageMut::try_alloc(img.width(), img.height(), FastBlurChannels::Channels3)
+                    .ok()?;
 
             gaussian_blur(
                 &gray_image,
@@ -177,15 +184,19 @@ pub fn gaussian_blur_image(
             )
             .ok()?;
 
-            let new_rgb_image =
-                RgbImage::from_raw(img.width(), img.height(), new_image.data.borrow().to_vec())?;
+            let new_rgb_image = RgbImage::from_raw(
+                img.width(),
+                img.height(),
+                new_image.data.try_into_vec().ok()?,
+            )?;
             Some(DynamicImage::ImageRgb8(new_rgb_image))
         }
         DynamicImage::ImageRgba8(img) => {
             let gray_image =
                 BlurImage::borrow(&img, img.width(), img.height(), FastBlurChannels::Channels4);
             let mut new_image =
-                BlurImageMut::alloc(img.width(), img.height(), FastBlurChannels::Channels4);
+                BlurImageMut::try_alloc(img.width(), img.height(), FastBlurChannels::Channels4)
+                    .ok()?;
             gaussian_blur(
                 &gray_image,
                 &mut new_image,
@@ -195,15 +206,18 @@ pub fn gaussian_blur_image(
                 precise_level,
             )
             .ok()?;
-            let new_rgba_image =
-                RgbaImage::from_raw(img.width(), img.height(), new_image.data.borrow().to_vec())?;
+            let new_rgba_image = RgbaImage::from_raw(
+                img.width(),
+                img.height(),
+                new_image.data.try_into_vec().ok()?,
+            )?;
             Some(DynamicImage::ImageRgba8(new_rgba_image))
         }
         DynamicImage::ImageLuma16(img) => {
             let gray_image =
                 BlurImage::borrow(&img, img.width(), img.height(), FastBlurChannels::Plane);
             let mut new_image =
-                BlurImageMut::alloc(img.width(), img.height(), FastBlurChannels::Plane);
+                BlurImageMut::try_alloc(img.width(), img.height(), FastBlurChannels::Plane).ok()?;
 
             gaussian_blur_u16(
                 &gray_image,
@@ -218,21 +232,23 @@ pub fn gaussian_blur_image(
             let new_rgb_image = ImageBuffer::<Luma<u16>, Vec<u16>>::from_raw(
                 img.width(),
                 img.height(),
-                new_image.data.borrow().to_vec(),
+                new_image.data.try_into_vec().ok()?,
             )?;
             Some(DynamicImage::ImageLuma16(new_rgb_image))
         }
         DynamicImage::ImageLumaA16(luma_alpha_image) => {
-            let mut intensity_plane = BlurImageMut::alloc(
+            let mut intensity_plane = BlurImageMut::try_alloc(
                 luma_alpha_image.width(),
                 luma_alpha_image.height(),
                 FastBlurChannels::Plane,
-            );
-            let mut alpha_plane = BlurImageMut::alloc(
+            )
+            .ok()?;
+            let mut alpha_plane = BlurImageMut::try_alloc(
                 luma_alpha_image.width(),
                 luma_alpha_image.height(),
                 FastBlurChannels::Plane,
-            );
+            )
+            .ok()?;
             let raw_buffer = luma_alpha_image.as_raw();
 
             for ((intensity, alpha), raw_buffer) in intensity_plane
@@ -249,16 +265,18 @@ pub fn gaussian_blur_image(
             let int = intensity_plane.to_immutable_ref();
             let alp = alpha_plane.to_immutable_ref();
 
-            let mut new_intensity_plane = BlurImageMut::alloc(
+            let mut new_intensity_plane = BlurImageMut::try_alloc(
                 luma_alpha_image.width(),
                 luma_alpha_image.height(),
                 FastBlurChannels::Plane,
-            );
-            let mut new_alpha_plane = BlurImageMut::alloc(
+            )
+            .ok()?;
+            let mut new_alpha_plane = BlurImageMut::try_alloc(
                 luma_alpha_image.width(),
                 luma_alpha_image.height(),
                 FastBlurChannels::Plane,
-            );
+            )
+            .ok()?;
 
             gaussian_blur_u16(
                 &int,
@@ -280,11 +298,11 @@ pub fn gaussian_blur_image(
             )
             .ok()?;
 
-            let mut new_raw_buffer =
-                vec![
-                    0u16;
-                    luma_alpha_image.width() as usize * luma_alpha_image.height() as usize * 2
-                ];
+            let mut new_raw_buffer = try_vec(
+                0u16,
+                luma_alpha_image.width() as usize * luma_alpha_image.height() as usize * 2,
+            )
+            .ok()?;
 
             for ((intensity, alpha), raw_buffer) in new_intensity_plane
                 .data
@@ -308,7 +326,8 @@ pub fn gaussian_blur_image(
             let gray_image =
                 BlurImage::borrow(&img, img.width(), img.height(), FastBlurChannels::Channels3);
             let mut new_image =
-                BlurImageMut::alloc(img.width(), img.height(), FastBlurChannels::Channels3);
+                BlurImageMut::try_alloc(img.width(), img.height(), FastBlurChannels::Channels3)
+                    .ok()?;
 
             gaussian_blur_u16(
                 &gray_image,
@@ -323,7 +342,7 @@ pub fn gaussian_blur_image(
             let new_rgb_image = ImageBuffer::<Rgb<u16>, Vec<u16>>::from_raw(
                 img.width(),
                 img.height(),
-                new_image.data.borrow().to_vec(),
+                new_image.data.try_into_vec().ok()?,
             )?;
             Some(DynamicImage::ImageRgb16(new_rgb_image))
         }
@@ -331,7 +350,8 @@ pub fn gaussian_blur_image(
             let gray_image =
                 BlurImage::borrow(&img, img.width(), img.height(), FastBlurChannels::Channels4);
             let mut new_image =
-                BlurImageMut::alloc(img.width(), img.height(), FastBlurChannels::Channels4);
+                BlurImageMut::try_alloc(img.width(), img.height(), FastBlurChannels::Channels4)
+                    .ok()?;
             gaussian_blur_u16(
                 &gray_image,
                 &mut new_image,
@@ -345,7 +365,7 @@ pub fn gaussian_blur_image(
             let new_rgb_image = ImageBuffer::<Rgba<u16>, Vec<u16>>::from_raw(
                 img.width(),
                 img.height(),
-                new_image.data.borrow().to_vec(),
+                new_image.data.try_into_vec().ok()?,
             )?;
             Some(DynamicImage::ImageRgba16(new_rgb_image))
         }
@@ -353,7 +373,8 @@ pub fn gaussian_blur_image(
             let gray_image =
                 BlurImage::borrow(&img, img.width(), img.height(), FastBlurChannels::Channels3);
             let mut new_image =
-                BlurImageMut::alloc(img.width(), img.height(), FastBlurChannels::Channels3);
+                BlurImageMut::try_alloc(img.width(), img.height(), FastBlurChannels::Channels3)
+                    .ok()?;
             gaussian_blur_f32(
                 &gray_image,
                 &mut new_image,
@@ -363,15 +384,19 @@ pub fn gaussian_blur_image(
                 IeeeBinaryConvolutionMode::Normal,
             )
             .ok()?;
-            let new_rgb_image =
-                Rgb32FImage::from_raw(img.width(), img.height(), new_image.data.borrow().to_vec())?;
+            let new_rgb_image = Rgb32FImage::from_raw(
+                img.width(),
+                img.height(),
+                new_image.data.try_into_vec().ok()?,
+            )?;
             Some(DynamicImage::ImageRgb32F(new_rgb_image))
         }
         DynamicImage::ImageRgba32F(img) => {
             let gray_image =
                 BlurImage::borrow(&img, img.width(), img.height(), FastBlurChannels::Channels4);
             let mut new_image =
-                BlurImageMut::alloc(img.width(), img.height(), FastBlurChannels::Channels4);
+                BlurImageMut::try_alloc(img.width(), img.height(), FastBlurChannels::Channels4)
+                    .ok()?;
             gaussian_blur_f32(
                 &gray_image,
                 &mut new_image,
@@ -384,7 +409,7 @@ pub fn gaussian_blur_image(
             let new_rgb_image = Rgba32FImage::from_raw(
                 img.width(),
                 img.height(),
-                new_image.data.borrow().to_vec(),
+                new_image.data.try_into_vec().ok()?,
             )?;
             Some(DynamicImage::ImageRgba32F(new_rgb_image))
         }

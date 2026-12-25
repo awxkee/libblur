@@ -31,7 +31,9 @@ use crate::filter1d::{ArenaPads, make_arena};
 use crate::filter2d::fft_utils::fft_next_good_size;
 use crate::filter2d::filter_2d_fft_real::filter_2d_fft_real_impl;
 use crate::filter2d::scan_se_2d::{scan_se_2d, scan_se_2d_complex};
+use crate::safe_math::SafeMul;
 use crate::to_storage::ToStorage;
+use crate::util::{try_collect, try_vec};
 use crate::{
     BlurError, BlurImage, BlurImageMut, EdgeMode2D, FastBlurChannels, FftNumber, KernelShape,
     MismatchedSize, Scalar, ThreadingPolicy,
@@ -84,17 +86,14 @@ where
         return Err(BlurError::FftChannelsNotSupported);
     }
 
-    if scan_se_2d(kernel, kernel_shape).is_empty() {
+    if scan_se_2d(kernel, kernel_shape)?.is_empty() {
         copy_plane(src, dst);
         return Ok(());
     }
 
     // A real kernel needs only the real-to-complex transforms, about half the work of the
     // complex path.
-    let kernel = kernel
-        .iter()
-        .map(|&x| x.as_())
-        .collect::<Vec<FftIntermediate>>();
+    let kernel: Vec<FftIntermediate> = try_collect(kernel.iter().map(|&x| x.as_()))?;
     let thread_count = threading_policy.thread_count(src.width, src.height);
     let pool = novtb::ThreadPool::new(thread_count);
     filter_2d_fft_real_impl::<T, FftIntermediate>(
@@ -164,7 +163,7 @@ where
     let thread_count = threading_policy.thread_count(src.width, src.height);
     let pool = novtb::ThreadPool::new(thread_count);
 
-    if scan_se_2d_complex(kernel, kernel_shape).is_empty() {
+    if scan_se_2d_complex(kernel, kernel_shape)?.is_empty() {
         copy_plane(src, dst);
         return Ok(());
     }
@@ -235,15 +234,15 @@ where
         border_constant,
     )?;
 
-    let mut arena_source = arena_v_src
-        .iter()
-        .map(|&v| Complex::<FftIntermediate> {
-            re: v.as_(),
-            im: 0f64.as_(),
-        })
-        .collect::<Vec<Complex<FftIntermediate>>>();
+    let mut arena_source = try_collect(arena_v_src.iter().map(|&v| Complex::<FftIntermediate> {
+        re: v.as_(),
+        im: 0f64.as_(),
+    }))?;
 
-    let mut kernel_arena = vec![Complex::<FftIntermediate>::default(); best_height * best_width];
+    let mut kernel_arena = try_vec(
+        Complex::<FftIntermediate>::default(),
+        best_height.safe_mul(best_width)?,
+    )?;
 
     // The kernel goes in mirrored around its center, so the spectrum product gives correlation,
     // `dst(y, x) = sum k(i, j) * src(y + i - kh / 2, x + j - kw / 2)`, as `filter_2d` does.
@@ -292,12 +291,12 @@ where
     )?;
 
     // Sized for both plans: the inverse one may need more than the forward one.
-    let mut scratch = vec![
-        Complex::<FftIntermediate>::default();
+    let mut scratch = try_vec(
+        Complex::<FftIntermediate>::default(),
         fft_forward
             .scratch_length()
-            .max(fft_inverse.scratch_length())
-    ];
+            .max(fft_inverse.scratch_length()),
+    )?;
 
     fft_forward
         .execute_with_scratch(&mut arena_source, &mut scratch)
