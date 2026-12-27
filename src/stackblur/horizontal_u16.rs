@@ -450,7 +450,7 @@ mod neon {
 
         #[inline(always)]
         unsafe fn div<const FORM: u8>(a: Self, scale: SumDivider) -> Self {
-            unsafe { crate::neon::vdivq_s32::<FORM>(a, scale) }
+            crate::neon::vdivq_s32::<FORM>(a, scale)
         }
 
         #[inline(always)]

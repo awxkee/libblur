@@ -36,22 +36,6 @@
     all(feature = "nightly_fcma", target_arch = "aarch64"),
     feature(stdarch_neon_fcma)
 )]
-#![cfg_attr(
-    all(feature = "avx512", any(target_arch = "x86", target_arch = "x86_64")),
-    feature(cfg_version)
-)]
-#![cfg_attr(
-    all(feature = "avx512", any(target_arch = "x86", target_arch = "x86_64")),
-    feature(avx512_target_feature)
-)]
-#![cfg_attr(
-    all(feature = "avx512", any(target_arch = "x86", target_arch = "x86_64")),
-    feature(stdarch_x86_avx512)
-)]
-#![cfg_attr(
-    all(feature = "avx512", any(target_arch = "x86", target_arch = "x86_64")),
-    feature(x86_amx_intrinsics)
-)]
 #![cfg_attr(feature = "nightly_f16", feature(f16))]
 #![deny(
     clippy::print_stdout,

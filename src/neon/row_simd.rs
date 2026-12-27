@@ -225,7 +225,7 @@ impl RowSimd for Neon {
         v: int32x4_t,
         by: crate::reciprocal::SumDivider,
     ) -> int32x4_t {
-        unsafe { crate::neon::vdivq_s32::<FORM>(v, by) }
+        crate::neon::vdivq_s32::<FORM>(v, by)
     }
 
     #[inline(always)]

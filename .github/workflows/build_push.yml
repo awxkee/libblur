@@ -36,6 +36,16 @@ jobs:
       - run: RUSTFLAGS="-C target-feature=+avx2,+f16c" cargo +nightly build --target x86_64-unknown-linux-gnu --features image,nightly_f16
       - run: cargo build --target armv7-unknown-linux-gnueabi
 
+  msrv:
+    name: MSRV
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      # rust-toolchain.toml pins nightly, so the version has to be explicit in each command
+      - run: rustup toolchain install 1.89.0 --profile minimal
+      - run: cargo +1.89.0 check --target x86_64-unknown-linux-gnu --features image,fft
+      - run: cargo +1.89.0 check --target x86_64-unknown-linux-gnu --features image,fft,avx512
+
   clippy:
     name: Clippy
     strategy:

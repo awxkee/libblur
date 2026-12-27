@@ -841,7 +841,7 @@ pub(crate) unsafe fn store_u16_s32_x5_wide<const CN: usize>(
 /// top, by the form `FORM` of [SumDivider](crate::reciprocal::SumDivider),
 /// which `by` has to have.
 #[inline(always)]
-pub(crate) unsafe fn vdivq_s32<const FORM: u8>(
+pub(crate) fn vdivq_s32<const FORM: u8>(
     v: int32x4_t,
     by: crate::reciprocal::SumDivider,
 ) -> int32x4_t {
