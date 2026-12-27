@@ -90,7 +90,7 @@ fn fg_horizontal_pass_neon_u8_form<const CN: usize, const FORM: u8, const NARROW
         end,
         edge_mode,
         (radius * radius / 2) as i32,
-        |v| unsafe { vdivq_s32::<FORM>(v, scale) },
+        |v| vdivq_s32::<FORM>(v, scale),
     );
 }
 

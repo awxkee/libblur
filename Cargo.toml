@@ -34,7 +34,7 @@ image = ["dep:image"]
 fft = ["dep:zaft"]
 # Enables NEON RDM intrinsics
 rdm = ["neon"]
-# Enables AVX-512. Requires nightly on rust compiler before 1.89.
+# Enables AVX-512 intrinsics
 avx512 = []
 # Enables NEON fcma, used in FFT and filter 1d complex. Requires nightly.
 nightly_fcma = ["zaft?/fcma"]
