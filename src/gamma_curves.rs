@@ -291,9 +291,9 @@ pub(crate) fn hlg_from_linear(linear: f32) -> f32 {
 }
 
 #[inline]
-/// Gamma transfer function for HLG
+/// Linear transfer function
 pub(crate) fn trc_linear(v: f32) -> f32 {
-    v.min(1.).min(0.)
+    v.clamp(0., 1.)
 }
 
 #[repr(C)]
@@ -341,6 +341,7 @@ impl From<u8> for TransferFunction {
             8 => TransferFunction::Smpte240,
             9 => TransferFunction::Pq,
             10 => TransferFunction::Hlg,
+            11 => TransferFunction::Linear,
             _ => TransferFunction::Srgb,
         }
     }
@@ -379,5 +380,27 @@ impl TransferFunction {
             TransferFunction::Hlg => hlg_from_linear(v),
             TransferFunction::Linear => trc_linear(v),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TransferFunction;
+    use crate::{BlurImage, FastBlurChannels};
+
+    #[test]
+    fn linear_transfer_preserves_normalized_samples() {
+        let samples = [0.0f32, 0.25, 0.5, 1.0];
+        let image = BlurImage::borrow(&samples, 4, 1, FastBlurChannels::Plane);
+        let linear = image.linearize(TransferFunction::Linear, false).unwrap();
+        let gamma = image.gamma(TransferFunction::Linear, false).unwrap();
+        assert_eq!(linear.data.as_ref(), samples);
+        assert_eq!(gamma.data.as_ref(), samples);
+    }
+
+    #[test]
+    fn linear_transfer_round_trips_through_u8() {
+        let linear = TransferFunction::Linear;
+        assert_eq!(TransferFunction::from(linear as u8), linear);
     }
 }
